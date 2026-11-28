@@ -1,0 +1,23 @@
+# Python caches / envs (the supplied zip shipped stale __pycache__ and .pytest_cache; never track them)
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Runtime logs contain borrower PII in the original code: never commit them
+logs/*
+!logs/.gitkeep
+*.log
+out/
+
+# Local secrets / overrides (the committed .env holds only the original, explicitly FAKE values under review)
+.env.local
+*.local.env
+*.pem
+
+# Terraform local state / providers (state can contain secrets)
+.terraform/
+*.tfstate
+*.tfstate.*
+.terraform.lock.hcl
