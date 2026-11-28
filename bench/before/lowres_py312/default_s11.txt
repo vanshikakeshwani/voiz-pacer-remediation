@@ -1,0 +1,37 @@
+### default_s11: python -m sim.run_campaign --seed 11
+
+=========== CAMPAIGN DAY REPORT ===========
+borrowers                        8000
+dials_placed                     1876
+vendor_429s                      44
+reached_rpc                      476
+ptp_borrowers                    176
+never_dialed                     7320
+status_counts                    {'pending': 7529, 'done': 431, 'in_progress': 40}
+stuck_in_progress                40
+---- compliance / customer harm ----
+dup_dials_within_10min           88
+dials_after_ptp                  224
+borrowers_over_attempt_cap       230
+out_of_window_dials              19
+latest_dial                      2026-11-24 20:01:52.800000+05:30
+attempts_burned_without_dial     44
+log_lines_with_phone_numbers     3756
+---- capacity ----
+  hour   dials  max_queue_depth
+     7       0                0
+     8     787              676
+     9     463              675
+    10     267              676
+    11     120              694
+    12      85              679
+    13      45              589
+    14      16              543
+    15      18              524
+    16      18              504
+    17      20              487
+    18      18              466
+    19      18              448
+    20       1              430
+===========================================
+

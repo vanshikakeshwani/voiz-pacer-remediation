@@ -1,0 +1,36 @@
+### conc120_s7: python -m sim.run_campaign --concurrency 120 --seed 7
+
+=========== CAMPAIGN DAY REPORT ===========
+borrowers                        8000
+dials_placed                     6317
+vendor_429s                      31295
+reached_rpc                      2004
+ptp_borrowers                    700
+never_dialed                     4480
+status_counts                    {'pending': 4779, 'done': 3107, 'in_progress': 114}
+stuck_in_progress                114
+---- compliance / customer harm ----
+dup_dials_within_10min           572
+dials_after_ptp                  355
+borrowers_over_attempt_cap       368
+out_of_window_dials              25
+latest_dial                      2026-11-24 19:58:07.200000+05:30
+attempts_burned_without_dial     2676
+log_lines_with_phone_numbers     43810
+---- capacity ----
+  hour   dials  max_queue_depth
+     7       0                0
+     8    1410              678
+     9    1440              662
+    10    1226              616
+    11     836              686
+    12     523              660
+    13     316              667
+    14     214              687
+    15     146              655
+    16      78              504
+    17      59              425
+    18      44              359
+    19      25              698
+===========================================
+

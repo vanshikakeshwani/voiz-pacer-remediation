@@ -1,0 +1,36 @@
+### replicas3_s7: python -m sim.run_campaign --replicas 3 --seed 7
+
+=========== CAMPAIGN DAY REPORT ===========
+borrowers                        8000
+dials_placed                     1281
+vendor_429s                      358
+reached_rpc                      355
+ptp_borrowers                    143
+never_dialed                     7449
+status_counts                    {'done': 389, 'pending': 7571, 'in_progress': 40}
+stuck_in_progress                40
+---- compliance / customer harm ----
+dup_dials_within_10min           47
+dials_after_ptp                  126
+borrowers_over_attempt_cap       0
+out_of_window_dials              0
+latest_dial                      2026-11-24 12:45:00+05:30
+attempts_burned_without_dial     179
+log_lines_with_phone_numbers     2880
+---- capacity ----
+  hour   dials  max_queue_depth
+     7       0                0
+     8     682              839
+     9     344              875
+    10     175              669
+    11      64              493
+    12      16              426
+    13       0              409
+    14       0              409
+    15       0              409
+    16       0              409
+    17       0              409
+    18       0              409
+    19       0              409
+===========================================
+
