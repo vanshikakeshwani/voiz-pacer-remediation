@@ -355,3 +355,81 @@ collapsing into 15,578 rejections.
   a 450–680-item backlog; harmless (claim rejects them) but wasteful — tune lease/backlog later.
 - Redaction catches phone-like digit runs only; names/amounts are protected by not logging them.
 - PII already shipped to CloudWatch in us-east-1 before this fix still needs deletion (infra checkpoint).
+
+---
+
+## Entry 5 — Checkpoint 4: graceful shutdown, task lifecycle, meaningful health checks
+
+**Date:** 2026-11-28 · **Model:** Claude Opus 5.5 (`claude-opus-5-5`) in Claude Code (desktop)
+**Prompt (summary):** "Consolidated CP4 (25 min, minimal and testable): RUNNING → DRAINING → STOPPED on SIGTERM; stop
+intake, let active calls finish, persist outcomes, keep uncertain claims/leases protected, never auto-redial unknown
+outcomes, exit on idle or deadline; env-gated ECS task-protection client with mocked tests and correct reference
+counting; a health-check command separating liveness, readiness, draining, progress, stalls and expected inactivity,
+with a degraded signal for unreconciled channel leases. Tests first; one default sim run for regressions; no Terraform."
+
+**Files changed**
+- `pacer/lifecycle.py` (new) — `Lifecycle` (state, idempotent `request_shutdown`, heartbeats, active-call count,
+  atomic status-file writes); `TaskProtection` (ECS agent `PUT $ECS_AGENT_URI/task-protection/v1/state`, 15-minute
+  expiry, re-asserted after 5 minutes, reference-counted hold/release under a lock, no-op without `ECS_AGENT_URI`,
+  errors logged and exposed but never fatal); `install_signal_handlers` (loop handlers on POSIX, `signal.signal`
+  fallback on Windows); `run_until_shutdown` (drain within `drain_deadline_s`; at the deadline cancel workers and
+  quarantine the claims this owner still holds).
+- `pacer/health.py` (new) — `python -m pacer.health`: exit 1 only when the status file or event loop is stale, the
+  service has stopped, the scheduler has not ticked for 3 ticks + 60 s, or workers have not progressed for longer than
+  any legitimate wait + call (965 s). Draining, idle (window closed / no work) and degraded (stall with work and free
+  channels for 15 min; unreconciled `unknown` channel leases) all exit 0 and are reported for alarms.
+- `pacer/dispatcher.py` — `lifecycle` hook; every gate checks "not draining" as well as the window; protection is
+  acquired before the vendor is contacted and the gate is re-checked afterwards; a drain refusal after a claim gives the
+  attempt back (`shutdown_before_dial`); worker heartbeats; a worker that receives an item after drain began puts it back.
+- `pacer/budget.py` — `wake_all()` so channel waiters re-check their gates immediately on drain.
+- `pacer/store.py` — `quarantine_owned_now(owner, reason)`; `shutdown_before_dial` added to `NOT_PLACED`.
+- `pacer/scheduler.py` — `run(stop, lifecycle=None)` records a heartbeat and wakes immediately on drain.
+- `pacer/main.py` — builds `Lifecycle` + `TaskProtection.from_env()`, installs signal handlers, runs
+  `run_until_shutdown`; `workers` now follows `MAX_CONCURRENCY` (was fixed at 40); `TRUNK_CHANNELS`,
+  `DRAIN_DEADLINE_S` (default 100 s, below Fargate's 120 s cap), `PACER_HEALTH_FILE`, `HOSTNAME` as claim owner.
+- Tests: `tests/test_shutdown_health.py` (13 functions / 22 cases); `tests/pacer_testkit.py` adds a `slow` vendor step.
+
+**Decisions and trade-offs**
+- *Why SIGTERM handling alone cannot finish a 10-minute call:* Fargate kills the task at most 120 s after SIGTERM.
+  Draining covers calls that end within the deadline; longer ones are cancelled and quarantined.
+- *Task protection* makes ECS skip busy tasks for scale-in and for replacement during deployments, so routine stops
+  wait until the task is idle. For deployments, old tasks must first stop taking work (a drain signal); otherwise a
+  constantly busy task holds the deployment until protection expires. The drain trigger is documented, not automated
+  (intended mechanism: a DB or SSM drain flag polled by the monitor loop). Protection does not help with OOM kills,
+  host/AZ failure, Spot interruption, manual StopTask or expiry. The task role needs `ecs:UpdateTaskProtection` (CP5).
+- *Uncertain calls:* at the drain deadline, calls still running are cancelled, their claims are quarantined at once
+  (`interrupted_by_shutdown`) and their channels stay `unknown`. On SIGKILL nothing runs: the claim lease expires and
+  the scheduler's reaper on a surviving task quarantines it. Neither path redials.
+- *Health:* a restart cannot fix a vendor outage and kills live calls, so stalls are "degraded" (alarm), not exit 1.
+  The check reads a status file the service writes atomically every 5 s: no HTTP server, no dependencies.
+- *Protection toggles* on every busy → idle transition; at campaign load the task is rarely idle, so this is cheap.
+  A debounce is a possible refinement.
+
+**Commands**
+```
+python bench/tools/run.py pytest -q -p no:cacheprovider -rA --tb=line     # before (22 failed / 66 passed) and after (88 passed, ×5)
+PY=<py3.14> bash bench/run_matrix.sh bench/checkpoints/cp4 cp4             # default s7, s11
+<py3.14> <scratch>/smoke_main.py <repo>                                    # serve() + health CLI + in-process SIGINT
+```
+
+**Regression tests — before:** 88 collected → **22 failed, 66 passed** (all 22 new cases: no lifecycle, protection or
+health component existed; originally no SIGTERM handler and `healthCheck = exit 0`). `bench/checkpoints/cp4/tests_before_fix.txt`.
+**After:** **88 passed** (6 original + 17 CP1 + 29 CP2 + 14 CP3 + 22 CP4), 5 consecutive runs (~8 s each).
+
+**Simulator (regression only):** default s7 12,050 dials / s11 12,157; 429s 30 / 30 (refunded); attempts burned 0;
+PII lines 0; dup / after-PTP / over-cap / out-of-window / stuck all 0; max 40 channels / 30 starts.
+`bench/checkpoints/cp4/COMPARISON.md`. Entry-point smoke test: health `idle` (exit 0) while running, SIGINT →
+DRAINING → STOPPED in ~3 s, then health `unhealthy` (exit 1).
+
+**AI mistakes found in this checkpoint (genuine)**
+1. Two of my new tests initially failed because the test vendor's "slow" call (0.2 s real) exceeded the default dial
+   timeout at test speed (0.06 s), so the call timed out instead of completing. Fixed the fixture (longer timeout);
+   assertions unchanged.
+2. A combined shell command for docs + commit failed to parse (quoting) before running anything; redone with file tools.
+
+**Remaining risks / not implemented**
+- No automated deploy-time drain trigger (procedure only); no CDR reconciler for quarantined claims and `unknown`
+  leases; no heartbeat reaper for leases of dead tasks; the Linux `add_signal_handler` path was not executed here;
+  ECS task-protection behaviour was not validated against AWS (no account) — only the request shape is tested.
+- The task definition still needs the health-check command, `stopTimeout = 120` and the IAM permission (CP5).
+- Health status is a local file: if it cannot be written, the check reports unhealthy (by design).

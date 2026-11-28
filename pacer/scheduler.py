@@ -48,10 +48,15 @@ class Scheduler:
             log.info("event=enqueued scheduler=%s count=%d queue=%d", self.name, len(due), self.queue.qsize())
         return len(due)
 
-    async def run(self, stop: asyncio.Event) -> None:
+    async def run(self, stop: asyncio.Event, lifecycle=None) -> None:
         while not stop.is_set():
             try:
                 await self.tick()
             except Exception:
                 log.exception("event=scheduler_error scheduler=%s", self.name)
-            await self.clock.sleep(self.cfg.scheduler_tick_s)
+            if lifecycle is not None:
+                lifecycle.beat("scheduler")
+            try:                                  # wake immediately on drain instead of finishing the tick sleep
+                await asyncio.wait_for(stop.wait(), timeout=self.cfg.scheduler_tick_s / self.clock.speed)
+            except asyncio.TimeoutError:
+                pass

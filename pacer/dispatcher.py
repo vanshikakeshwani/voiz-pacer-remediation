@@ -44,7 +44,7 @@ log = get_logger("pacer.dispatcher")
 class Dispatcher:
     def __init__(self, store: Store, queue: asyncio.Queue, telephony: MockTelephony,
                  slots: SlotPool, clock: SimClock, cfg: PacerConfig, owner: str = "",
-                 budget: Optional[TrunkBudget] = None, rng: Optional[random.Random] = None):
+                 budget: Optional[TrunkBudget] = None, rng: Optional[random.Random] = None, lifecycle=None):
         self.store = store
         self.queue = queue
         self.tel = telephony
@@ -55,17 +55,22 @@ class Dispatcher:
         self.budget = budget or TrunkBudget(store.db, clock, trunk_id=cfg.trunk_id, channels=cfg.trunk_channels,
                                             starts_limit=cfg.trunk_starts_limit, window_s=cfg.trunk_rate_window_s)
         self.rng = rng or random.Random()
+        self.lifecycle = lifecycle            # pacer.lifecycle.Lifecycle; None = always accepting (simulator)
+
+    def _may_start(self, now) -> bool:
+        """Compliance window AND not draining. Checked at every gate, so a draining task starts no call."""
+        return (self.lifecycle is None or self.lifecycle.accepting) and can_start_call(now, self.cfg)
 
     async def handle(self, item: QueueItem) -> None:
         bid = item.borrower_id
-        if not can_start_call(self.clock.now(), self.cfg):
-            log.info("event=skip borrower=%s reason=outside_window", bid)
+        if not self._may_start(self.clock.now()):
+            log.info("event=skip borrower=%s reason=outside_window_or_draining", bid)
             return  # borrower stays pending; the scheduler re-enqueues it in the next window
 
         result = None
         async with self.slots.held():
-            if not can_start_call(self.clock.now(), self.cfg):
-                log.info("event=skip borrower=%s reason=outside_window_after_slot_wait", bid)
+            if not self._may_start(self.clock.now()):
+                log.info("event=skip borrower=%s reason=gate_after_slot_wait", bid)
                 return
             lease = await self.budget.acquire_channel(self.owner)
             state = {"dialing": False, "unknown": False}
@@ -85,8 +90,8 @@ class Dispatcher:
 
     async def _claim_and_dial(self, bid: int, lease: int, state: dict):
         now = self.clock.now()
-        if not can_start_call(now, self.cfg):
-            log.info("event=skip borrower=%s reason=outside_window_after_channel_wait", bid)
+        if not self._may_start(now):
+            log.info("event=skip borrower=%s reason=gate_after_channel_wait", bid)
             return None
         claim_until = now + timedelta(seconds=self.cfg.trunk_rate_window_s + self.cfg.dial_timeout_s
                                       + self.cfg.claim_lease_margin_s)
@@ -104,20 +109,39 @@ class Dispatcher:
                                          b.attempt_id)
             raise
 
-        now = self.clock.now()
-        if not can_start_call(now, self.cfg):          # final gate, right before the vendor
-            await self.store.release_claim(b.id, b.claim_token, next_window_start(now, self.cfg),
-                                           "compliance_deferred", b.attempt_id)
-            log.info("event=compliance_deferred borrower=%s attempt_id=%s", b.id, b.attempt_id)
+        if not await self._final_gate(b):
             return None
+        if self.lifecycle is not None:
+            await self.lifecycle.call_started()          # ECS task protection on BEFORE the vendor is contacted
+            if not await self._final_gate(b):            # drain may have begun while protection was being set
+                self.lifecycle.call_finished()
+                return None
 
         state["dialing"] = True
         log.info("event=call_started borrower=%s attempt_id=%s channels_in_use=%s starts_in_window=%s",
                  b.id, b.attempt_id, self.budget.channels_in_use(), self.budget.starts_in_window())
-        outcome = await self._dial(b)
+        try:
+            outcome = await self._dial(b)
+        finally:
+            if self.lifecycle is not None:
+                self.lifecycle.call_finished()
         state["dialing"] = False
         state["unknown"] = outcome == "error"
         return b, outcome
+
+    async def _final_gate(self, b: Borrower) -> bool:
+        """Immediately before the vendor: window and drain. A refused call gives its attempt back."""
+        now = self.clock.now()
+        if self.lifecycle is not None and not self.lifecycle.accepting:
+            await self.store.release_claim(b.id, b.claim_token, now, "shutdown_before_dial", b.attempt_id)
+            log.info("event=shutdown_before_dial borrower=%s attempt_id=%s", b.id, b.attempt_id)
+            return False
+        if not can_start_call(now, self.cfg):
+            await self.store.release_claim(b.id, b.claim_token, next_window_start(now, self.cfg),
+                                           "compliance_deferred", b.attempt_id)
+            log.info("event=compliance_deferred borrower=%s attempt_id=%s", b.id, b.attempt_id)
+            return False
+        return True
 
     async def _dial(self, b: Borrower) -> str:
         try:
@@ -169,7 +193,14 @@ class Dispatcher:
             try:
                 item = await asyncio.wait_for(self.queue.get(), timeout=1.0)
             except asyncio.TimeoutError:
+                if self.lifecycle is not None:
+                    self.lifecycle.beat("worker")
                 continue
+            if self.lifecycle is not None:
+                self.lifecycle.beat("worker")
+            if stop.is_set():                     # drained while waiting: leave the item for another task
+                self.queue.put_nowait(item)
+                break
             try:
                 await self.handle(item)
             except Exception:

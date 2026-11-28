@@ -79,7 +79,7 @@ class Borrower:
 
 
 # call_attempts outcomes that mean "no call was placed": they do not count as an attempt
-NOT_PLACED = ("rate_limited", "compliance_deferred", "cancelled_before_dial", "not_dialed")
+NOT_PLACED = ("rate_limited", "compliance_deferred", "cancelled_before_dial", "not_dialed", "shutdown_before_dial")
 
 
 class Store:
@@ -222,6 +222,12 @@ class Store:
         return self._owned_txn(
             f"UPDATE borrowers SET status = 'quarantined', last_outcome = ?, claim_until = NULL WHERE {_OWNED}",
             (outcome, borrower_id, token), attempt_id, outcome)
+
+    def quarantine_owned_now(self, owner: str, reason: str) -> int:
+        """Shutdown deadline: quarantine every claim this process still holds (calls interrupted mid-flight)."""
+        return self._write(
+            "UPDATE borrowers SET status = 'quarantined', last_outcome = ?, claim_until = NULL"
+            " WHERE status = 'in_progress' AND claim_owner = ?", (reason, owner))
 
     async def quarantine_expired_claims(self, now: datetime) -> int:
         """Claims whose lease ran out (worker crashed / was killed mid-call) -> quarantined."""

@@ -120,6 +120,13 @@ class TrunkBudget:
                 f.set_result(True)
                 return
 
+    def wake_all(self) -> None:
+        """Wake every local channel waiter (e.g. on drain) so it re-checks its gates."""
+        while self._waiters:
+            f = self._waiters.popleft()
+            if not f.done():
+                f.set_result(True)
+
     async def acquire_channel(self, holder: str) -> int:
         """Wait for a free licensed channel. FIFO, one wake-up per release (no thundering herd)."""
         loop = asyncio.get_running_loop()

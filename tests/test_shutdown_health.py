@@ -33,6 +33,7 @@ class FakeAgent:
 
 
 def service(script, items=(), capacity=2, deadline_s=5.0, **cfg):
+    cfg.setdefault("dial_timeout_s", 10_000)     # 1 s real at test speed: longer than a "slow" (0.2 s) call
     d, store, queue, vendor, slots = make(script, capacity=capacity, borrowers=max(len(items), 1), **cfg)
     events = []
     agent = FakeAgent(events)

@@ -23,6 +23,8 @@ case $SET in
   cp2)
     run default_s7 --seed 7; run default_s11 --seed 11; run replicas3_s7 --replicas 3 --seed 7
     run hang005_s11 --hang-rate 0.05 --seed 11; run hang0_s7 --hang-rate 0 --seed 7 ;;
+  cp4)
+    run default_s7 --seed 7; run default_s11 --seed 11 ;;
   cp3)
     run default_s7 --seed 7; run default_s11 --seed 11; run replicas3_s7 --replicas 3 --seed 7
     run hang005_s11 --hang-rate 0.05 --seed 11; run conc120_s7 --concurrency 120 --seed 7 ;;
