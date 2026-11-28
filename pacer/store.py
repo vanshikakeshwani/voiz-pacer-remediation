@@ -38,7 +38,8 @@ CREATE TABLE borrowers (
     claim_owner     TEXT,                              -- worker that holds the claim
     claim_token     INTEGER NOT NULL DEFAULT 0,        -- fencing token, +1 per claim
     claim_until     TEXT,                              -- claim lease expiry
-    enqueued_until  TEXT                               -- scheduler enqueue lease (dedup)
+    enqueued_until  TEXT,                              -- scheduler enqueue lease (dedup)
+    reject_streak   INTEGER NOT NULL DEFAULT 0         -- consecutive vendor 429s (backoff)
 );
 CREATE TABLE call_attempts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -73,6 +74,12 @@ class Borrower:
     claim_token: int = 0
     claim_until: Optional[str] = None
     enqueued_until: Optional[str] = None
+    reject_streak: int = 0
+    attempt_id: Optional[int] = None      # not a column: the call_attempts row created by claim()
+
+
+# call_attempts outcomes that mean "no call was placed": they do not count as an attempt
+NOT_PLACED = ("rate_limited", "compliance_deferred", "cancelled_before_dial", "not_dialed")
 
 
 class Store:
@@ -89,6 +96,21 @@ class Store:
         cur = self.db.execute(sql, args)
         self.db.commit()
         return cur.rowcount
+
+    def _owned_txn(self, borrower_sql: str, args: tuple, attempt_id: Optional[int], outcome: str) -> bool:
+        """Fenced borrower update + matching call_attempts update, committed together or not at all."""
+        try:
+            if self.db.execute(borrower_sql, args).rowcount != 1:
+                self.db.commit()                   # matched nothing: no change to commit
+                return False                       # stale token / already finished: no-op (idempotent)
+            if attempt_id is not None:
+                self.db.execute("UPDATE call_attempts SET ended_at = ?, outcome = ? WHERE id = ?",
+                                (_ts(self.clock.now()), outcome, attempt_id))
+            self.db.commit()
+            return True
+        except BaseException:
+            self.db.rollback()
+            raise
 
     # ---- seeding -------------------------------------------------------
     def seed(self, rows: List[dict]) -> None:
@@ -136,48 +158,70 @@ class Store:
     # ---- dispatcher: claim lifecycle ---------------------------------------
     async def claim(self, borrower_id: int, owner: str, now: datetime, max_attempts: int,
                     lease_until: datetime) -> Optional[Borrower]:
-        """Claim the borrower and reserve one attempt, or return None if not eligible right now.
+        """Claim the borrower, reserve one attempt and create its call_attempts row, in ONE transaction.
 
-        Eligible = pending (not claimed, not terminal, not quarantined), retry time reached, under the cap.
+        Returns None if not eligible right now. Eligible = pending (not claimed, not terminal, not
+        quarantined), retry time reached, under the cap. The returned Borrower carries `attempt_id`.
         """
         await self._rt()
-        row = self.db.execute(
-            "UPDATE borrowers SET status = 'in_progress', attempts = attempts + 1,"
-            " claim_owner = ?, claim_token = claim_token + 1, claim_until = ?, enqueued_until = NULL"
-            " WHERE id = ? AND status = 'pending' AND next_attempt_at <= ? AND attempts < ?"
-            " RETURNING *",
-            (owner, _ts(lease_until), borrower_id, _ts(now), max_attempts),
-        ).fetchall()
-        self.db.commit()
-        return Borrower(**dict(row[0])) if row else None
+        try:
+            rows = self.db.execute(
+                "UPDATE borrowers SET status = 'in_progress', attempts = attempts + 1,"
+                " claim_owner = ?, claim_token = claim_token + 1, claim_until = ?, enqueued_until = NULL"
+                " WHERE id = ? AND status = 'pending' AND next_attempt_at <= ? AND attempts < ?"
+                " RETURNING *",
+                (owner, _ts(lease_until), borrower_id, _ts(now), max_attempts),
+            ).fetchall()
+            if not rows:
+                self.db.commit()                   # matched nothing: no change to commit
+                return None
+            b = Borrower(**dict(rows[0]))
+            b.attempt_id = self.db.execute(
+                "INSERT INTO call_attempts (borrower_id, attempt_no, started_at) VALUES (?, ?, ?)",
+                (b.id, b.attempts, _ts(now))).lastrowid
+            self.db.commit()
+            return b
+        except BaseException:
+            self.db.rollback()
+            raise
 
     async def complete_claim(self, borrower_id: int, token: int, outcome: str,
-                             retry_at: Optional[datetime]) -> bool:
-        """Finish an owned claim: back to pending at retry_at, or terminal 'done' if retry_at is None."""
+                             retry_at: Optional[datetime], attempt_id: Optional[int] = None) -> bool:
+        """Finish an owned claim for a PLACED call: pending at retry_at, or terminal 'done' if None."""
         await self._rt()
         if retry_at is None:
-            sql = f"UPDATE borrowers SET status = 'done', last_outcome = ?, {_CLEAR_CLAIM} WHERE {_OWNED}"
+            sql = (f"UPDATE borrowers SET status = 'done', last_outcome = ?, reject_streak = 0, {_CLEAR_CLAIM}"
+                   f" WHERE {_OWNED}")
             args = (outcome, borrower_id, token)
         else:
-            sql = (f"UPDATE borrowers SET status = 'pending', next_attempt_at = ?, last_outcome = ?, {_CLEAR_CLAIM}"
-                   f" WHERE {_OWNED}")
+            sql = (f"UPDATE borrowers SET status = 'pending', next_attempt_at = ?, last_outcome = ?,"
+                   f" reject_streak = 0, {_CLEAR_CLAIM} WHERE {_OWNED}")
             args = (_ts(retry_at), outcome, borrower_id, token)
-        return self._write(sql, args) == 1
+        return self._owned_txn(sql, args, attempt_id, outcome)
 
-    async def release_claim(self, borrower_id: int, token: int, retry_at: datetime, reason: str) -> bool:
-        """Give back a claim for a call that was NOT placed: refund the reserved attempt."""
-        await self._rt()
-        return self._write(
+    def release_claim_now(self, borrower_id: int, token: int, retry_at: datetime, reason: str,
+                          attempt_id: Optional[int] = None, rejected: bool = False) -> bool:
+        """Give back a claim for a call that was NOT placed and refund the reserved attempt.
+
+        Fenced by the claim token and idempotent (a replay or stale token changes nothing). Synchronous so
+        it can run in cleanup during cancellation. `rejected` counts a vendor 429 for backoff.
+        """
+        return self._owned_txn(
             f"UPDATE borrowers SET status = 'pending', attempts = attempts - 1, next_attempt_at = ?,"
-            f" last_outcome = ?, {_CLEAR_CLAIM} WHERE {_OWNED}",
-            (_ts(retry_at), reason, borrower_id, token)) == 1
+            f" last_outcome = ?, reject_streak = reject_streak + ?, {_CLEAR_CLAIM} WHERE {_OWNED}",
+            (_ts(retry_at), reason, 1 if rejected else 0, borrower_id, token), attempt_id, reason)
 
-    async def quarantine(self, borrower_id: int, token: int, outcome: str) -> bool:
+    async def release_claim(self, borrower_id: int, token: int, retry_at: datetime, reason: str,
+                            attempt_id: Optional[int] = None, rejected: bool = False) -> bool:
+        await self._rt()
+        return self.release_claim_now(borrower_id, token, retry_at, reason, attempt_id, rejected)
+
+    async def quarantine(self, borrower_id: int, token: int, outcome: str, attempt_id: Optional[int] = None) -> bool:
         """Outcome unknown (the vendor may have placed the call): park for reconciliation, never auto-redial."""
         await self._rt()
-        return self._write(
+        return self._owned_txn(
             f"UPDATE borrowers SET status = 'quarantined', last_outcome = ?, claim_until = NULL WHERE {_OWNED}",
-            (outcome, borrower_id, token)) == 1
+            (outcome, borrower_id, token), attempt_id, outcome)
 
     async def quarantine_expired_claims(self, now: datetime) -> int:
         """Claims whose lease ran out (worker crashed / was killed mid-call) -> quarantined."""

@@ -216,16 +216,28 @@ def test_failure_before_dial_releases_slot_and_borrower_without_calling_vendor()
     async def go():
         d, store, queue, vendor, slots = make(["no_answer"], capacity=1)
 
-        async def broken_insert(*a, **k):
-            raise RuntimeError("db write failed")
-        store.insert_attempt = broken_insert
+        # CP3: the call-history row is written inside the atomic claim transaction, so the injected
+        # "db write failed" moves there (it used to patch the separate insert_attempt() call).
+        real = store.db
+
+        class BrokenHistoryInsert:
+            def __getattr__(self, n):
+                return getattr(real, n)
+
+            def execute(self, sql, *a):
+                if sql.lstrip().upper().startswith("INSERT INTO CALL_ATTEMPTS"):
+                    raise RuntimeError("db write failed")
+                return real.execute(sql, *a)
+        store.db = BrokenHistoryInsert()
         try:
             await d.handle(QueueItem(1, T0))
         except Exception:
             pass
+        store.db = real
         assert vendor.calls == []
         assert slots.free == 1
         assert row(store)["status"] == "pending", "a call that was never placed must not strand the borrower"
+        assert row(store)["attempts"] == 0, "the reserved attempt is rolled back with the claim (CP3)"
     asyncio.run(go())
 
 

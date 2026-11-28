@@ -1,0 +1,2 @@
+### default_s11 repeat 2: python -m sim.run_campaign --seed 11 (wake-one code)
+worker_unhandled_errors=0

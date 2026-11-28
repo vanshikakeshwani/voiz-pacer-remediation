@@ -3,16 +3,16 @@
 Runs as N replicas (one per pacer pod) for high availability.
 """
 import asyncio
-import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from .clock import SimClock
 from .compliance import can_start_call
 from .config import PacerConfig
+from .logging_utils import get_logger
 from .store import Store
 
-log = logging.getLogger("pacer.scheduler")
+log = get_logger("pacer.scheduler")
 
 
 @dataclass
@@ -33,8 +33,7 @@ class Scheduler:
         now = self.clock.now()
         expired = await self.store.quarantine_expired_claims(now)
         if expired:
-            log.warning("%s quarantined %d expired claims (outcome unknown, needs reconciliation)",
-                        self.name, expired)
+            log.warning("event=claims_quarantined scheduler=%s count=%d reason=lease_expired", self.name, expired)
         if not can_start_call(now, self.cfg):
             return 0
         if self.queue.qsize() >= self.cfg.queue_high_watermark:
@@ -46,7 +45,7 @@ class Scheduler:
         for bid in due:
             await self.queue.put(QueueItem(bid, now))
         if due:
-            log.info("%s enqueued %d borrowers (queue=%d)", self.name, len(due), self.queue.qsize())
+            log.info("event=enqueued scheduler=%s count=%d queue=%d", self.name, len(due), self.queue.qsize())
         return len(due)
 
     async def run(self, stop: asyncio.Event) -> None:
@@ -54,5 +53,5 @@ class Scheduler:
             try:
                 await self.tick()
             except Exception:
-                log.exception("%s tick failed", self.name)
+                log.exception("event=scheduler_error scheduler=%s", self.name)
             await self.clock.sleep(self.cfg.scheduler_tick_s)

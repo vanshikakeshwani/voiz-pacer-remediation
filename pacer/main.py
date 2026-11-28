@@ -20,7 +20,8 @@ from .telephony import MockTelephony
 async def serve() -> None:
     cfg = PacerConfig(max_concurrency=int(os.getenv("MAX_CONCURRENCY", "40")))
     clock = SimClock(datetime.now(IST), speed=1.0)
-    setup_logging(os.getenv("LOG_PATH", "logs/pacer.log"))
+    # stdout for the awslogs driver; a file only if LOG_PATH is set explicitly
+    setup_logging(os.getenv("LOG_PATH") or None, stdout=True)
     store = Store(clock)
     queue: asyncio.Queue = asyncio.Queue()
     slots = SlotPool(cfg.max_concurrency)

@@ -241,3 +241,117 @@ Full list: `bench/checkpoints/cp2/tests_before_fix.txt`.
 - `timeout` retries rely on the vendor docs' "no final response" semantics; production needs an explicit hang-up/CANCEL.
 - `attempts` is still lifetime, not per day; 429s still consume attempts and are re-queued immediately (CP3).
 - Compliance initiation-only interpretation and the 60 s guard need lender sign-off; holidays/DND/consent not modelled.
+
+---
+
+## Entry 4 — Checkpoint 3: shared trunk budget, rate limiting, attempt integrity, PII-free logging
+
+**Date:** 2026-11-28 · **Model:** Claude Opus 5.5 (`claude-opus-5-5`) in Claude Code (desktop)
+**Prompt (summary):** "Consolidated CP3 (35 min): respect the shared 40-channel / 30-starts-per-rolling-minute trunk;
+429s must not consume attempts or cause retry storms; remove PII from logs; keep CP1/CP2 invariants. Tests first
+(capacity competition, two budget instances on one DB, window boundaries, bursts, recovery after exception/cancel, 429
+with no attempt, repeated 429s, exactly-once fenced compensation, cancel while waiting for rate, rate wait across 19:00,
+no names/phones/amounts in logs incl. exceptions), run on CP2 first. DB-backed TrunkBudget with transactional
+operations and a PostgreSQL design; transactional, idempotent refunds; bounded jittered backoff; structured stdout
+logging. Verify on default s7/s11, replicas 3, hang 0.05, concurrency 120 (stress, not licence)."
+
+**Files changed**
+- `pacer/budget.py` (new) — `TrunkBudget`: tables `trunk_channel_leases` (active / unknown / released) and
+  `trunk_starts`; every check-and-take is one short `BEGIN IMMEDIATE` transaction (SAVEPOINT if the shared connection is
+  already in one); channel waiters are FIFO with exactly one wake-up per release plus a 15 s fallback poll for releases
+  by other processes; rate waits sleep until the oldest start leaves the window; inclusive 65 s window (60 s + 5 s
+  latency-jitter margin); `unknown` leases are never auto-reclaimed (`reconcile_release` after CDR check).
+- `pacer/store.py` — `claim()` now creates the `call_attempts` row in the same transaction as the claim and attempt
+  reservation (closes the crash gap); `complete_claim` / `release_claim(_now)` / `quarantine` update the borrower and
+  its attempt row together, fenced by the claim token, idempotent; `reject_streak` column for 429 backoff;
+  `NOT_PLACED` outcomes documented.
+- `pacer/dispatcher.py` — order: gate → local slot → gate → trunk channel → claim → trunk start token → final gate →
+  dial. 429: refund + `60·2^streak` s capped at 900 s × U(0.5, 1) jitter, no re-queue. Cancel while waiting for a start
+  token: claim released with refund. Cancel mid-dial or unknown outcome: channel held as `unknown`. All log lines are
+  `event=… borrower=<id> attempt_id=<id>`; no name/phone/amount; exceptions logged by type, not message.
+- `pacer/logging_utils.py` — `get_logger()` adds a redaction filter at the source; `setup_logging(path, stdout)` adds it
+  to handlers too; redacts Indian-mobile-like digit runs in messages and formatted tracebacks.
+- `pacer/scheduler.py` — `event=` logs via `get_logger`. `pacer/main.py` — logs to stdout (awslogs), file only if
+  `LOG_PATH` is set. `pacer/config.py` — `trunk_channels`, `trunk_starts_limit`, `trunk_rate_window_s`, `trunk_id`,
+  `reject_backoff_base_s`, `reject_backoff_max_s`; `max_concurrency` is now documented as the local in-flight limit.
+- Tests: `tests/test_trunk_attempts_logging.py` (14). `tests/pacer_testkit.py`: `real_sleep` clock option, PII-bearing
+  fixtures, `boom_pii` vendor step. `tests/test_worker_lifecycle.py`: the pre-dial-failure test now injects the failure
+  into the claim's history INSERT (that INSERT moved into the claim transaction) and additionally asserts the attempt is
+  rolled back — same intent, stricter.
+
+**Rate-limiter alternatives considered**
+| Option | Multi-pod | Notes |
+|---|---|---|
+| Process-local sliding window / token bucket | No (each pod gets the full 30) | What CP1/CP2 effectively had (nothing). Rejected. |
+| Static split (30/N, 40/N per pod) | Only for fixed N | Breaks on autoscaling and deploy overlap (2N tasks). |
+| **DB-backed leases + start log (chosen)** | Yes, via DB serialisation | No new infrastructure; 30 starts/min and 40 leases are trivial DB load. |
+| Redis/ElastiCache token bucket | Yes | Better at hundreds of starts/s across many trunks; new critical dependency. |
+| Single elected dialer per trunk | Yes | Simplest to reason about; failover must rebuild in-flight count (from these same lease rows). |
+
+**PostgreSQL deployment requirements** (not executed here): same tables; `pg_advisory_xact_lock(hashtext(trunk_id))`
+around count-and-insert (or 40 slot rows with `FOR UPDATE SKIP LOCKED`); `started_at = clock_timestamp()` from the DB to
+remove pod clock skew; lease `holder` = ECS task ARN + heartbeat; a reaper moves leases of dead tasks to `unknown`, and
+only CDR reconciliation releases them; index `(trunk_id, state)` and `(trunk_id, started_at)`; prune starts > 1 day.
+
+**Attempt accounting decisions**
+- Placed calls (vendor outcome, 503, timeout) count; NOT placed (429, compliance deferral, cancel before dial, failed
+  claim transaction) do not. Invariant tested: `borrowers.attempts == count(call_attempts with a counted outcome)`.
+- Daily vs lifetime: **not changed.** `attempts` is still a lifetime counter. The simulator covers one day, and
+  `sim/report.py` compares `borrowers.attempts` with the day's CDR count, so a per-day reset would not change any
+  harness metric but would change schema semantics without a multi-day test. Production plan: add `attempt_date`
+  (IST) to `call_attempts`, derive "attempts today" from counted rows for today (or a `(borrower_id, ist_date)` counter
+  row updated in the claim transaction), keep history rows forever (audit), backfill from existing rows; confirm with the
+  lender whether the cap is per day, per week, or per campaign.
+
+**Regression tests — before fix (CP2 code + new tests):** 66 collected → **13 failed, 53 passed.** The one new test that
+passed (`test_attempt_refund_is_exactly_once_and_fenced`) is a guard: CP2's `release_claim` was already fenced. Failures:
+no budget module / config fields; dispatcher has no shared channel limit; claim and history row not one transaction
+("DID NOT RAISE"); 429 consumed an attempt (`assert 1 == 0`) and re-queued; attempt counter ≠ counted history (`(3, …)`);
+synthetic phone found in logs; `setup_logging` had no stdout option. Full list (synthetic phone masked):
+`bench/checkpoints/cp3/tests_before_fix.txt`.
+
+**Regression tests — after fix:** **66 passed** (6 original + 17 CP1 + 29 CP2 + 14 CP3), 4 consecutive runs.
+
+**Simulator** — `bench/checkpoints/cp3/COMPARISON.md` (cp2 → cp3 final; conc 120 vs original):
+
+| | default s7 | default s11 | replicas 3 s7 | hang 0.05 s11 | conc 120 s7 |
+|---|---|---|---|---|---|
+| dials placed | 12,399 → 11,910 | 12,299 → 10,983 (repeats 11,941 / 11,848) | 12,274 → 11,027 | 10,993 → 10,369 | 5,570 → 11,190 |
+| vendor 429s | 735 → 21 | 919 → 41 | 889 → 60 | 315 → 40 | 15,578 → 30 |
+| attempts burned w/o dial | 720 → **0** | 890 → **0** | 815 → **0** | 315 → **0** | 2,525 → **0** |
+| PII log lines | 25,291 → **0** | 25,261 → **0** | 25,174 → **0** | 21,725 → **0** | 26,598 → **0** |
+| reached RPC | 4,406 → 4,313 | 4,390 → 3,964 (repeats 4,303 / 4,311) | 4,402 → 3,970 | 3,869 → 3,641 | 1,807 → 4,056 |
+| PTP borrowers | 1,398 → 1,389 | 1,454 → 1,281 (repeats 1,435 / 1,426) | 1,431 → 1,326 | 1,206 → 1,139 | 584 → 1,262 |
+| dup / after-PTP / over-cap / OOW / stuck | 0 → 0 | 0 → 0 | 0 → 0 | 0 → 0 | → 0 |
+| max channels / max starts per 65 s | — → 40 / 30 | — → 40 / 30 | — → 40 / 30 | — → 40 / 30 | — → 40 / 30 |
+
+Throughput: CP3 is 0–5 % below CP2 on the repeated scenario (s11: 12,299 vs 11,848–11,941) and within the documented
+noise elsewhere; this is the cost of enforcing a limit CP2 did not enforce (CP2 sent starts until the vendor said 429;
+those 429s then burned attempts). At concurrency 120 the pacer now behaves like the 40-channel trunk it has, instead of
+collapsing into 15,578 rejections.
+
+**AI mistakes / incomplete work found in this checkpoint (genuine)**
+1. *Thundering herd in my first TrunkBudget.* Channel release woke every waiting worker. Found because the concurrency-120
+   stress run placed fewer dials (10,238) than the default run (12,246). Changed to FIFO single wake-up; concurrency 120
+   rose to 11,190. Both batches are kept.
+2. *Over-reading one run.* After the change, default s11 dropped to 10,983 and I initially considered it a regression.
+   Two repeats gave 11,941 / 11,848, so it was run-to-run noise; single-run cells must not be over-interpreted.
+3. *Transaction handling bug in my first store change.* `claim()` rolled back when no row matched, which on a shared
+   connection would also roll back unrelated uncommitted work, and `BEGIN IMMEDIATE` failed inside an open transaction.
+   Caught by two CP2 tests; fixed (commit on no-match; SAVEPOINT when already in a transaction).
+4. *Over-eager pruning.* Start records older than 10 windows were deleted inside the take-start transaction; the burst
+   test (manual clock) showed records disappearing. Now kept for one day (also useful for audit).
+5. *5 s rate margin is not enough in this compressed-time harness* (gate-to-vendor delay up to ~36 sim-s observed), so
+   21–60 429s/day remain; all handled safely. I did not widen the margin to chase the seed-specific count.
+
+**Remaining limitations**
+- **Not an AWS multi-pod proof.** Two `TrunkBudget` instances on one SQLite file were tested; Postgres locking was not.
+- Our start timestamps come from each process's clock; production must use the DB clock.
+- `unknown` channel leases need a CDR reconciler (only a manual `reconcile_release` exists); a crashed pod's leases
+  stay `active` until a heartbeat reaper exists (not built).
+- `--replicas` still means scheduler coroutines in one process.
+- Lifetime (not daily) attempt counter — documented plan above.
+- Stale queue items rejected by the claim (2,659–4,330/day) come from the 20-min enqueue lease expiring while items sit in
+  a 450–680-item backlog; harmless (claim rejects them) but wasteful — tune lease/backlog later.
+- Redaction catches phone-like digit runs only; names/amounts are protected by not logging them.
+- PII already shipped to CloudWatch in us-east-1 before this fix still needs deletion (infra checkpoint).

@@ -10,8 +10,17 @@ from datetime import time
 @dataclass
 class PacerConfig:
     # --- capacity ---
-    max_concurrency: int = 40          # SIP channels licensed on the trunk
+    max_concurrency: int = 40          # calls this process may have in flight (local SlotPool); NOT the licence
     workers: int = 40                  # dispatcher coroutines
+    # shared trunk budget (all pods together): licensed channels and vendor start rate
+    trunk_channels: int = 40           # SIP channels licensed on the trunk
+    trunk_starts_limit: int = 30       # vendor: 30 starts per rolling 60 s
+    trunk_rate_window_s: float = 65.0  # 60 s + 5 s margin for vendor API-latency jitter (see budget.py)
+    trunk_id: str = "trunk-1"
+
+    # --- vendor rejections (429) ---
+    reject_backoff_base_s: int = 60    # 60, 120, 240 ... s, capped, with 50-100 % jitter
+    reject_backoff_max_s: int = 900
     scheduler_replicas: int = 2        # HA: two pacer pods run the scheduler loop
 
     # --- scheduler ---
