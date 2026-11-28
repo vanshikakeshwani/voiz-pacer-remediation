@@ -56,3 +56,88 @@
 1. *Wrong reproduction result.* The AI's first 429 reproduction (S5) pre-filled the vendor's rolling window with 30 starts stamped "now", then reported "3 CDRs, 0 × 429" — i.e. it appeared to show the 429 path was fine. Caught because the output contradicted the scenario's own setup (a saturated trunk cannot place calls). Cause: the sim clock advanced >60 sim-seconds before the dial (host timer granularity), so the injected starts aged out of the window. Fixed by stamping the injected starts in the future; the corrected run shows 0 CDRs, 3 × 429, attempts = 3.
 2. *Unexamined measurement environment.* The AI ran the first baseline batch before checking simulator timing on this host; the low-res numbers were materially different (e.g. default seed 7: 1,578 vs ≈ 2,050 dials; out-of-window with hang 0: 892 vs 1,123). Caught when the S5 anomaly prompted a direct measurement of `asyncio.sleep` granularity. Both batches are kept and labelled; only the calibrated one is used.
 3. *Tooling slip.* The first calibrated batch used `/usr/bin/time`, which doesn't exist in Git Bash; every run failed immediately. Caught by reading the run output before using it; re-run without it.
+
+---
+
+## Entry 2 — Checkpoint 1: baseline preservation and worker lifecycle reliability
+
+**Date:** 2026-11-28 · **Model:** Claude Opus 5.5 (`claude-opus-5-5`) in Claude Code (desktop)
+**Prompt (summary):** "Begin Checkpoint 1 (35 min). Preserve baseline evidence (git baseline commit, .gitignore, bench/before, harness, environment, protected-file hashes). Write deterministic regression tests for the worker lifecycle (hang → TimeoutError, slot recovery, borrower/attempt state, unexpected exceptions, cancellation, repeated timeouts, double release), run them on the original first, then fix `dispatcher.py`/`slots.py` with guaranteed cleanup, explicit TimeoutError handling, distinction between confirmed rejection and uncertain outcome; re-run tests and a focused sim comparison (default s7, s11, hang 0.05); update AI_LOG; commit. Do not start claiming/compliance/rate-limit/infra checkpoints."
+
+**Commits:** `788968a` original baseline · `47a4cd7` Phase 1 evidence + harness · `8a52ad5` failing regression tests · (this checkpoint's fix commit — see `git log`)
+
+**Files changed**
+- `pacer/slots.py` — `asyncio.Semaphore`-backed pool (cancellation-safe acquire), `release()` raises on over-release, `held()` async context manager releases exactly once.
+- `pacer/dispatcher.py` — `handle()` split into begin-attempt / dial / record; slot held via `SlotPool.held()`; `_dial()` classifies every outcome (`rate_limited`, `failed`, `timeout`, `error`, vendor outcome) and lets only cancellation escape; pre-dial failure puts the borrower back to `pending` (vendor never contacted).
+- `pacer/retry.py` — `timeout` and `error` added to `RETRYABLE` (normal 30/60 min backoff).
+- `tests/test_worker_lifecycle.py` — 13 test functions / 17 cases.
+- `.gitignore`, `.gitattributes`, `bench/` (baseline results, harness, README with environment & hashes).
+
+**Decisions and trade-offs**
+- *Context manager over hand-placed `release()` calls:* one release site, covers return/exception/cancel; double release now raises instead of silently inflating capacity.
+- *Hung call = attempt (`timeout`):* the vendor CDR exists ("hung"), so counting it is the compliance-safe reading. **Assumption, confirm with lender.**
+- *Unexpected exception during dial = `error`, counted, normal backoff, not re-queued:* the request may have reached the vendor; an immediate redial risks a duplicate call. Production needs CDR reconciliation to resolve it.
+- *Exception before dial:* vendor not contacted → borrower back to `pending` (+30 min). `attempts` may already be incremented → over-count (safe direction); exact accounting deferred to the attempt-accounting checkpoint.
+- *Cancellation:* slot released; the attempt row is left open and the borrower `in_progress` because the call outcome is unknown and DB writes during cancellation are unreliable. Recovery belongs to the lease/reaper (claiming checkpoint) and drain (shutdown checkpoint).
+- *Slot released before bookkeeping* (as in the original) so the channel is not held across DB round-trips.
+- *Kept unchanged on purpose:* 429 path (still burns an attempt and re-queues), PII log lines, scheduler, compliance — separate checkpoints.
+
+**Simulated vs real telephony:** `asyncio.wait_for` cancels the vendor coroutine. In `MockTelephony` that cancels `clock.sleep(3600)`, so the simulated "call" ends and its CDR stays `hung`. A real carrier leg is **not** torn down by cancelling an HTTP wait; production needs the vendor's hang-up API and CDR reconciliation (unresolved, documented).
+
+**Commands**
+```
+git init -b main; git add <original files> .gitignore; git commit            # 788968a
+python bench/tools/run.py pytest -q -p no:cacheprovider -rA --tb=line         # before fix (Py 3.12.10, pytest 9.2.0)
+python bench/tools/run.py pytest -q -p no:cacheprovider                       # after fix, ×5
+PY=<py3.14> bash bench/run_matrix.sh bench/checkpoints/cp1 cp1                 # calibrated harness
+sha256sum pacer/telephony.py sim/report.py; git diff --quiet 788968a -- pacer/telephony.py sim/report.py
+```
+
+**Regression tests — before fix (original code + new tests):** 23 collected → **13 failed, 10 passed.**
+The 6 original tests passed; 4 new cases passed on the original because they guard paths that were already correct
+(`every_outcome_path_returns_the_slot[no_answer|503|429]`, `cancelled_acquire_does_not_consume_a_slot`) — they are
+regression guards for the new implementation, not demonstrations of the bug. Failing (all 13 expected):
+hung call escapes `handle`; slot not recovered after timeout; borrower left `in_progress`; attempt `outcome=None`;
+unmodified vendor with `hang_rate=1` (CDR `hung`, DB unfinished); 5 successive timeouts → "only 2/6 dials, free slots 0/2";
+outcome paths `hang` and `boom` leak the slot; unexpected exception not classified; pre-dial failure strands borrower;
+single worker stalls after an exception ("1/2 dials"); cancelled worker keeps its slot; double release over-frees.
+Full list: `bench/checkpoints/cp1/tests_before_fix.txt`.
+
+**Regression tests — after fix:** **23 passed** (6 original + 17 new), 5 consecutive runs, ~0.9 s each.
+
+**Simulator (calibrated harness, same as Phase 1)** — `bench/checkpoints/cp1/COMPARISON.md`:
+
+| | default s7 | default s11 | hang 0.05 s11 |
+|---|---|---|---|
+| dials placed | 2,050 → 12,680 | 2,094 → 12,844 | 717 → 11,505 |
+| dials/h at 13:00 | 25 → 1,039 | 37 → 1,078 | 0 → 949 |
+| PTP borrowers | 216 → 1,286 | 224 → 1,290 | 80 → 1,142 |
+| worker unhandled errors | 40 → 0 | 40 → 0 | 40 → 0 |
+| timeouts recovered | — → 257 | — → 265 | — → 547 |
+| stuck_in_progress | 39 → 40 | 40 → 40 | 40 → 39 |
+| dup within 10 min | 65 → 3,338 | 70 → 3,515 | 22 → 2,420 |
+| dials after PTP | 210 → 1,437 | 216 → 1,503 | 43 → 1,538 |
+| out-of-window dials | 0 → 1,030 | 0 → 1,122 | 0 → 1,005 |
+| attempts burned w/o dial | 179 → 881 | 184 → 662 | 185 → 434 |
+
+`stuck_in_progress` ≈ 40 after the fix are calls in flight when the simulator cancels everything at 20:00 (the original
+with `--hang-rate 0` shows the same 39–40); it is not slot leakage. Violation counts rose because the pacer now runs all
+day — the masked bugs predicted in Phase 1.
+
+**AI mistakes / incomplete recommendations found in this checkpoint (genuine)**
+1. Phase 1 (§3.1 S3, "Verify") said that after the leak fix `stuck_in_progress ≈ 0 at 20:00`. That was incomplete: it
+   ignored calls in flight at the simulator's 20:00 cancellation, which the Phase 1 `--hang-rate 0` baseline already
+   showed (39–40). Caught when the after-fix run still showed 40; resolved by comparing against that baseline rather than
+   assuming a leak. The metric becomes a meaningful check only after the compliance and shutdown checkpoints.
+2. Shell slips: a `sed` path-stripping expression broke on Windows backslashes (twice); the command was simplified. No
+   effect on results.
+
+**Remaining limitations**
+- Process-local fix: `SlotPool` is still per process. It does **not** make channel capacity correct across ECS tasks.
+- Cancelling `wait_for` ends the *simulated* call only; a real carrier leg needs a vendor hang-up + CDR reconciliation.
+- A cancelled or crashed worker leaves the attempt open and the borrower `in_progress` (outcome unknown); recovery needs
+  the claim lease/reaper and shutdown drain.
+- DB failure *after* the dial (in `_record`) still leaves the borrower `in_progress` (same recovery path).
+- Pre-dial failures may over-count `attempts` (safe direction).
+- Unchanged by design (later checkpoints): duplicates/no atomic claim, compliance window, 429 burning attempts and hot
+  re-queue, PII in logs, shutdown, infrastructure.
