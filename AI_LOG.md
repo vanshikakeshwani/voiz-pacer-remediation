@@ -504,3 +504,58 @@ there is no recorded failing-before run for them (they would fail on CP4 because
 - Credential rotation and US data migration/deletion (`infra/README.md` §6).
 - CDR reconciliation job and CDR-based compliance metrics; automated deploy drain in the pipeline.
 - Docker image build/scan in CI (hadolint, Trivy), image digest pinning, ECR immutable tags.
+
+---
+
+## Entry 7 — Checkpoint 5 closure: Terraform validation and independent review
+
+**Date:** 2026-11-28 · **Model:** Claude Opus 5.5 (`claude-opus-5-5`) in Claude Code (desktop); external reviewer: ChatGPT
+(review run by the user, not by this session).
+**Prompt (summary):** "Complete CP5 validation: `terraform init -backend=false`, `fmt -check`, `validate` (provider download
+from the official registry explicitly approved; no plan/apply, no AWS). Verify an independent ChatGPT finding that the ECS
+Exec drain procedure conflicts with the read-only root filesystem; keep the hardening, replace the mechanism without a new
+subsystem; re-inspect writable paths, task-protection IAM, deployment percentages, secret injection, network assumptions,
+alarm sources; optional Docker/hadolint; re-run tests/Checkov; document; commit."
+
+**Commands and actual results**
+```
+terraform -chdir=infra init -backend=false        # v1.17.2: success, hashicorp/aws 5.100.0
+terraform -chdir=infra validate                   # 1st run: BLOCKED - "An Application Control policy has blocked this file"
+                                                  #   (Windows blocked the newly downloaded provider .exe; nothing evaluated)
+terraform -chdir=infra providers lock -platform=linux_amd64 -platform=windows_amd64
+terraform -chdir=infra validate                   # "Success! The configuration is valid." (x3; -json: 0 errors, 0 warnings)
+terraform -chdir=infra fmt -check                 # exit 0
+checkov -d infra --framework terraform ...        # 3.4.11: 139 passed / 5 failed (same documented exceptions)
+checkov -f Dockerfile --framework dockerfile ...  # 47 passed / 0 failed
+python bench/tools/run.py pytest -q -p no:cacheprovider   # 93 passed
+```
+No security setting was changed to get past the first blocked run; subsequent runs were simply allowed. Docker and hadolint
+are not installed; the image was not built (left as a documented limitation). `.terraform.lock.hcl` is now committed
+(removed from `.gitignore`); `.terraform/` (provider binaries) stays ignored.
+
+**Independent review finding — verified and fixed (an AI mistake in my CP5 design)**
+- *Finding (ChatGPT):* the deploy procedure used `aws ecs execute-command … touch /tmp/pacer-drain` while the task definition
+  sets `readonlyRootFilesystem = true`.
+- *Verification:* the AWS ECS developer guide's ECS Exec page says the SSM agent needs a writable container filesystem and a
+  read-only root filesystem "isn't supported" (read via the web-fetch tool). My CP5 procedure therefore could not work. I had
+  also added an ECS Exec logging configuration partly to satisfy Checkov `CKV_AWS_224` without checking the feature's own
+  prerequisites — a case of a scanner rule steering the design.
+- *Fix:* kept the read-only root filesystem; removed ECS Exec (`enable_execute_command = false`, `ssmmessages:*` statement,
+  cluster exec configuration, `PACER_DRAIN_FILE` from the task definition and Dockerfile). The deploy procedure now relies on
+  the calling window plus task protection: deploy after ~19:15 IST when the task is idle; an in-window deploy waits until the
+  task goes idle; emergency replacement via StopTask drains 100 s and quarantines the rest. A Postgres-backed drain flag is
+  recorded as a future prerequisite; the local `drain_file` hook stays (tested, not wired to production).
+- *Other items re-inspected:* writable paths (SQLite is in-memory; only `/tmp` health file — writability of the Fargate
+  bind-mount volume by uid 10001 must be verified), task-protection IAM ARN, `min 0 / max 100` with one task, secret
+  injection (execution role + CMK decrypt, `<arn>:<json-key>::`), NAT prerequisite for AWS APIs and the vendor, alarm metric
+  sources vs strings the app logs. No other material inconsistencies found. Also corrected an overstatement in
+  `infra/README.md`: borrower state survives task replacement only once the Postgres store exists.
+
+**Remaining limitations**
+- No `plan`/`apply` and no AWS account: IAM policy evaluation, KMS key-policy conditions, task-protection behaviour during
+  deployments, StopTask vs protection, circuit-breaker behaviour while a deploy waits, and `/tmp` volume permissions are
+  unverified against AWS.
+- No image build or container smoke test (no Docker/hadolint on this host).
+- 5 Checkov findings remain as documented exceptions; `CKV_AWS_224` is now not applicable (no ECS Exec).
+- Postgres/SQS adapters, production drain flag, CDR reconciliation, US data migration/deletion and credential rotation
+  remain open.

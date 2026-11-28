@@ -5,8 +5,7 @@ FROM python:3.12.8-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PACER_HEALTH_FILE=/tmp/pacer-health.json \
-    PACER_DRAIN_FILE=/tmp/pacer-drain
+    PACER_HEALTH_FILE=/tmp/pacer-health.json
 
 WORKDIR /app
 
@@ -19,7 +18,7 @@ RUN pip install --no-cache-dir -r requirements-runtime.txt
 COPY pacer/ ./pacer/
 
 # Unprivileged user. /tmp (world-writable; mounted as a volume when the root FS is read-only) holds the health
-# status and drain files.
+# status file.
 RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin pacer
 USER 10001
 

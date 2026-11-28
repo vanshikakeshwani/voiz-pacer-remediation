@@ -8,7 +8,8 @@
 #   * separate execution and task roles, resource-scoped; task role may update its own task protection
 #   * SQS visibility 960 s (> 600 s call + waits), long polling, KMS, dead-letter queue
 #   * real health check (python -m pacer.health), stopTimeout 120 s, drain deadline 100 s, immutable image digest,
-#     deployment circuit breaker; NO CPU autoscaling and a single active dialer (see service block)
+#     deployment circuit breaker; NO CPU autoscaling and a single active dialer (see service block); no ECS Exec
+#     (read-only root filesystem)
 #   * log retention + KMS, metric filters on the pacer's event= log lines, five alarms to an SNS topic
 #
 # Prerequisites supplied by the platform team (not created here): a VPC in ap-south-1 with >= 2 private subnets
@@ -390,11 +391,6 @@ data "aws_iam_policy_document" "task" {
     actions   = ["rds-db:connect"]
     resources = ["arn:${local.partition}:rds-db:${var.region}:${local.account_id}:dbuser:${aws_db_instance.pacer.resource_id}/pacer_app"]
   }
-  statement {
-    sid       = "EcsExecForDrain" # operator drain trigger during deploys (touch /tmp/pacer-drain)
-    actions   = ["ssmmessages:CreateControlChannel", "ssmmessages:CreateDataChannel", "ssmmessages:OpenControlChannel", "ssmmessages:OpenDataChannel"]
-    resources = ["*"] # these actions do not support resource-level permissions
-  }
 }
 
 resource "aws_iam_role_policy" "task" {
@@ -410,16 +406,8 @@ resource "aws_ecs_cluster" "voiz" {
     name  = "containerInsights"
     value = "enabled"
   }
-  configuration {
-    execute_command_configuration {
-      kms_key_id = aws_kms_key.pacer.arn
-      logging    = "OVERRIDE" # audit every ECS Exec session (deploy drain) to the encrypted log group
-      log_configuration {
-        cloud_watch_log_group_name     = aws_cloudwatch_log_group.pacer.name
-        cloud_watch_encryption_enabled = true
-      }
-    }
-  }
+  # No ECS Exec: it requires a writable root filesystem (SSM agent), and the pacer runs read-only. Interactive
+  # shells into tasks that hold borrower data are not part of the operating model.
 }
 
 resource "aws_ecs_task_definition" "pacer" {
@@ -454,7 +442,6 @@ resource "aws_ecs_task_definition" "pacer" {
       { name = "DRAIN_DEADLINE_S", value = "100" },
       { name = "REQUIRE_TASK_PROTECTION", value = "true" },
       { name = "PACER_HEALTH_FILE", value = "/tmp/pacer-health.json" },
-      { name = "PACER_DRAIN_FILE", value = "/tmp/pacer-drain" },
       { name = "STALL_ALERT_S", value = "300" },
       { name = "DB_HOST", value = aws_db_instance.pacer.address },
       { name = "DB_NAME", value = "pacer" },
@@ -491,7 +478,7 @@ resource "aws_ecs_service" "pacer" {
   cluster                = aws_ecs_cluster.voiz.id
   task_definition        = aws_ecs_task_definition.pacer.arn
   launch_type            = "FARGATE"
-  enable_execute_command = true # used only for the deploy drain trigger
+  enable_execute_command = false # incompatible with readonlyRootFilesystem; see infra/README.md §3
   propagate_tags         = "SERVICE"
 
   # ONE active dialer. The application's claim/budget logic is correct across processes only when they share one
@@ -500,8 +487,9 @@ resource "aws_ecs_service" "pacer" {
   # Raise desired_count (for HA, not throughput) only after the shared-store adapters exist.
   desired_count = 1
 
-  # No overlap between old and new task during a deploy (two dialers never run at once). The old task must drain
-  # first: see infra/README.md "Deploy procedure". Cost: a short dialing gap per deploy, preferred over double dials.
+  # No overlap between old and new task during a deploy (two dialers never run at once). A busy task is protected
+  # (CP4), so ECS replaces it only once it is idle - in practice after the calling window closes (last call ends by
+  # ~19:10 IST). Deploy outside calling hours; see infra/README.md "Deploy procedure".
   deployment_minimum_healthy_percent = 0
   deployment_maximum_percent         = 100
   deployment_circuit_breaker {

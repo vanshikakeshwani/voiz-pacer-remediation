@@ -1,0 +1,19 @@
+﻿terraform scan results:
+
+Passed checks: 139, Failed checks: 5, Skipped checks: 0
+
+Check: CKV_AWS_338: "Ensure CloudWatch log groups retains logs for at least 1 year"
+	FAILED for resource: aws_cloudwatch_log_group.pacer
+	File: \main.tf:317-321
+Check: CKV_AWS_109: "Ensure IAM policies does not allow permissions management / resource exposure without constraints"
+	FAILED for resource: aws_iam_policy_document.kms
+	File: \main.tf:117-150
+Check: CKV_AWS_111: "Ensure IAM policies does not allow write access without constraints"
+	FAILED for resource: aws_iam_policy_document.kms
+	File: \main.tf:117-150
+Check: CKV_AWS_356: "Ensure no IAM policies documents allow "*" as a statement's resource for restrictable actions"
+	FAILED for resource: aws_iam_policy_document.kms
+	File: \main.tf:117-150
+Check: CKV2_AWS_57: "Ensure Secrets Manager secrets should have automatic rotation enabled"
+	FAILED for resource: aws_secretsmanager_secret.vendor_api_key
+	File: \main.tf:279-283

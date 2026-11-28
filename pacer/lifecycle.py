@@ -129,7 +129,7 @@ class Lifecycle:
         self.active_calls = 0
         self.heartbeats = {"loop": wall(), "scheduler": None, "worker": None, "last_call_started": None}
         self.probe: Callable[[], dict] = dict
-        self.drain_file = drain_file            # operator drain trigger (e.g. `touch` via ECS Exec during a deploy)
+        self.drain_file = drain_file            # local drain hook; no production writer yet (ECS Exec is incompatible with a read-only root FS)
         self.stall_alert_s = stall_alert_s      # emit event=dispatch_stall after this long (alarm source)
         self.started_at = wall()
 

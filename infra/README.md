@@ -1,7 +1,8 @@
 # VOIZ pacer infrastructure — remediation notes (CP5)
 
 Infrastructure-as-code only. **Nothing here has been deployed, planned against, or validated in an AWS account.**
-`terraform validate` was not run (see "Validation"). Statements about AWS behaviour are design intent, not measured.
+`terraform validate` passes locally (provider 5.100.0); no `plan`/`apply` was run. Statements about AWS behaviour are
+design intent, not measured.
 
 ## 1. Before → after
 
@@ -10,9 +11,9 @@ Infrastructure-as-code only. **Nothing here has been deployed, planned against, 
 | Region | `us-east-1` (provider, logs, ECR) | `ap-south-1` default; variable validation allows only `ap-south-1` / `ap-south-2` |
 | RDS exposure | `publicly_accessible = true`, SG `0.0.0.0/0:5432` | private, DB subnet group, SG ingress 5432 **only from the app SG**, no egress |
 | RDS resilience | single-AZ, no backups, no deletion protection, skip final snapshot, `db.t3.micro` | Multi-AZ, 14-day backups (02:00 IST window), deletion protection, final snapshot, `db.t4g.medium`, gp3 autoscaling storage, Performance Insights, enhanced monitoring |
-| Encryption | RDS unencrypted, SQS/logs default | one customer-managed KMS key (rotation on) for RDS, PI, master secret, SQS, logs, SNS, ECS Exec; `rds.force_ssl = 1`, app `DB_SSLMODE=verify-full` |
+| Encryption | RDS unencrypted, SQS/logs default | one customer-managed KMS key (rotation on) for RDS, PI, master secret, SQS, logs, SNS; `rds.force_ssl = 1`, app `DB_SSLMODE=verify-full` |
 | Secrets | DB password in TF/state, `.env`, task env; vendor key in `.env` and task env | RDS-managed master password in Secrets Manager (`manage_master_user_password`); vendor key in a Secrets Manager secret set out-of-band; injected via `secrets`; `.env` removed, `.env.example` placeholders only |
-| IAM | one role for execution + task, `Action:* Resource:*` | execution role (managed ECR/logs + read the 2 secrets + KMS decrypt) and task role (dial queue, KMS, **own-cluster task protection**, `rds-db:connect` for one DB user, ECS Exec channels) |
+| IAM | one role for execution + task, `Action:* Resource:*` | execution role (managed ECR/logs + read the 2 secrets + KMS decrypt) and task role (dial queue, KMS, **own-cluster task protection**, `rds-db:connect` for one DB user); ECS Exec disabled |
 | App network | public subnets, `assign_public_ip = true` | private subnets, no public IP; egress 443 (vendor API + AWS APIs via NAT) and 5432 to the DB SG only |
 | SQS | visibility 60 s, 4-day retention, no DLQ, no encryption | visibility 960 s, retention 1 h, long polling 20 s, KMS, DLQ (maxReceiveCount 5, 14 days) + redrive-allow policy |
 | Health check | `CMD-SHELL exit 0` | `python -m pacer.health` (interval 30, timeout 5, retries 3, start 60) |
@@ -43,19 +44,28 @@ Infrastructure-as-code only. **Nothing here has been deployed, planned against, 
 **Single active dialer.** The application's claim, channel and start-rate logic is correct across processes only when
 they share one Postgres database. This repository still runs an in-memory SQLite stand-in per task, and there are no
 Postgres or SQS adapters. Two tasks today would be two independent pacers on one trunk — exactly the 24-Nov failure.
-So `desired_count = 1`. HA comes from ECS replacing a failed task (alarm: `pacer-not-running`); the borrower state
-survives because claims, leases and quarantine live in the database.
+So `desired_count = 1`. HA comes from ECS replacing a failed task (alarm: `pacer-not-running`). Borrower state survives
+a task replacement only once the Postgres store exists (claims, leases and quarantine are database rows); with today's
+in-memory stand-in it would not.
 
-**Deploy procedure (no overlap, no cut calls in routine cases).**
-1. `terraform apply` / `update-service` with the new image digest. With `minimum_healthy_percent = 0` and
-   `maximum_percent = 100` ECS must stop the old task before starting the new one; while the old task is busy it is
-   protected (CP4), so ECS waits.
-2. Pipeline triggers the drain: `aws ecs execute-command … --command "touch /tmp/pacer-drain"` (audited to the log group).
-   The task goes DRAINING: no new calls; active calls finish (≤ 10 min); protection clears when idle; the process exits 0.
-3. ECS starts the new task. Dialing gap ≈ longest in-flight call + task start (~1–2 min) — accepted over double dialing.
-4. Circuit breaker rolls back if the new task keeps failing its health check.
-Risk if step 2 is skipped: the deploy waits until protection expires (15 min after the last refresh) and then stops a
-busy task with SIGTERM → 100 s drain → remaining calls quarantined.
+**Deploy procedure (no overlap, no cut calls in routine cases).** *Revised after an independent review: the first
+CP5 version told operators to `touch /tmp/pacer-drain` through ECS Exec, but ECS Exec does not support a read-only
+root filesystem (AWS docs), so that step could never have worked. ECS Exec is now disabled; read-only hardening is kept.*
+1. Deploy outside the calling window: after ~19:15 IST (dialing stops at 18:59 and the 600 s dial timeout ends every
+   call by ~19:10) and before 08:00. The task is idle, so it is not protected.
+2. `terraform apply` / `update-service` with the new image digest. With `minimum_healthy_percent = 0` and
+   `maximum_percent = 100` ECS stops the old task first: SIGTERM → DRAINING → nothing in flight → exit 0 within seconds.
+3. ECS starts the new task; the circuit breaker rolls back if it keeps failing its health check.
+- *Deploy started during calling hours:* the busy task stays protected (protection is re-asserted while calls continue),
+  so ECS waits; the replacement completes automatically once the window closes and the task goes idle. The old task
+  keeps dialing meanwhile; there is never a second dialer. (Verify against AWS that a waiting deployment is not marked
+  failed by the circuit breaker in this case.)
+- *Emergency in-window replacement:* `aws ecs stop-task` sends SIGTERM → 100 s drain → calls still running are
+  cancelled and quarantined, channels held for reconciliation (CP4). Expect up to 40 interrupted calls. (Verify that
+  StopTask is not blocked by task protection.)
+- *Future control channel:* a drain flag in the shared Postgres database (a `pacer_control` row polled by the monitor
+  loop) once the Postgres adapter exists. The application already has the hook (`Lifecycle(drain_file=…)`, tested
+  locally); it is not wired to any production mechanism.
 
 **Task-protection failures.** `REQUIRE_TASK_PROTECTION = true`: if the agent call fails, the task starts no *new* call
 (claim given back, no attempt used), active calls continue, health turns `degraded`, and `uncertain-outcomes` pages
@@ -109,15 +119,16 @@ ratio metric; CloudWatch alarm on RDS CPU/connections and free storage.
   instance during a paused window), verified, then deleted including snapshots and log groups, with the deletion
   evidenced for the lender's infosec and DPO. Not automated here.
 
-## 7. Validation (actual results; tools run on Windows 11, offline)
+## 7. Validation (actual results; Windows 11 host, no AWS credentials, no plan/apply)
 
 | Tool | Version | Result |
 |---|---|---|
-| `terraform fmt -check -diff` | Terraform v1.17.2 | exit 0 (original file failed fmt: exit 3) |
-| `terraform init -backend=false` / `validate` | — | **not run**: needs the AWS provider download from the HashiCorp registry, which was not approved in this session. Run `terraform -chdir=infra init -backend=false && terraform -chdir=infra validate` before use. |
-| Checkov Terraform | 3.4.11 | **140 passed, 5 failed** (Phase 1 original: 22 passed, 31 failed) |
+| `terraform -chdir=infra init -backend=false` | Terraform v1.17.2 | success; `hashicorp/aws` **5.100.0** from the Terraform registry (download approved by the user). `.terraform.lock.hcl` committed with hashes for `linux_amd64` and `windows_amd64` (`terraform providers lock`); `.terraform/` git-ignored |
+| `terraform -chdir=infra fmt -check` | v1.17.2 | exit 0 (original file: exit 3) |
+| `terraform -chdir=infra validate` | v1.17.2 | **"Success! The configuration is valid."** — valid, 0 errors, 0 warnings (`-json`), 3 consecutive runs. The first attempt failed before evaluating anything: Windows Application Control blocked the newly downloaded provider executable ("An Application Control policy has blocked this file"); later runs were allowed without any change to security settings. |
+| Checkov Terraform | 3.4.11 | **139 passed, 5 failed** (Phase 1 original: 22 passed, 31 failed). `CKV_AWS_224` (ECS Exec logging) no longer applies because ECS Exec is not configured. |
 | Checkov Dockerfile | 3.4.11 | **47 passed, 0 failed** (original: 21 passed, 3 failed) |
-| `docker build`, hadolint | — | **not available** on this host; the Dockerfile was not built. |
+| `docker build`, hadolint | — | **not installed** on this host; the image was not built or smoke-tested. |
 
 Remaining Checkov findings (documented exceptions, no suppression comments added):
 - `CKV_AWS_109/111/356` on the KMS key policy: the `kms:*` statement for the account root is AWS's standard default key
@@ -142,3 +153,29 @@ One lender today: ~12,000 dials/day (simulator, 8,000 borrowers) over an 11-hour
 - SQS: ~3–5 requests per dial (send, receive, delete, long-poll empty receives); KMS requests for SQS/Secrets.
 - Secrets Manager: 2 secrets. KMS: 1 CMK. SNS: negligible.
 - Telephony and LLM costs are outside AWS and expected to dominate.
+
+## 9. Independent review (ChatGPT) — finding and resolution
+
+- **Finding:** the CP5 deploy procedure used ECS Exec to create a drain file, while the task definition sets
+  `readonlyRootFilesystem = true`.
+- **Verified:** AWS ECS developer guide, "ECS Exec" page — the SSM agent needs a writable container filesystem, so a
+  read-only root filesystem "isn't supported". The finding was correct; the procedure could not have worked.
+- **Resolution:** kept the read-only root filesystem; removed ECS Exec (`enable_execute_command = false`, removed the
+  `ssmmessages:*` task-role statement and the cluster exec configuration, removed `PACER_DRAIN_FILE` from the task
+  definition); rewrote the deploy procedure around the calling window and task protection (§3); recorded the
+  Postgres-backed drain flag as a future prerequisite. No new subsystem.
+- **Other items reviewed at the same time:**
+  - *Writable paths:* SQLite is `:memory:` (no file). The health status file is the only runtime write → `/tmp`, a task
+    volume, with `PYTHONDONTWRITEBYTECODE=1`. **Verify on Fargate** that the empty bind-mount volume at `/tmp` is writable
+    by uid 10001; if not, the app logs `event=status_write_failed` and the health check fails on the first deploy (loud).
+  - *Task protection IAM:* `ecs:UpdateTaskProtection` / `GetTaskProtection` on `task/voiz/*` (long task-ARN format). OK.
+  - *Deployment percentages:* `min 0 / max 100` with `desired_count = 1` — no overlap. OK.
+  - *Secret injection:* execution role can `GetSecretValue` the vendor secret and the RDS-managed master secret and
+    `kms:Decrypt` the CMK that encrypts both; `valueFrom` uses the `<arn>:<json-key>::` form for the RDS secret. OK.
+  - *Network:* private subnets need a NAT route for ECR, Secrets Manager, CloudWatch Logs, SQS, the ECS agent's
+    task-protection call and the vendor API (prerequisite, not created here); the app SG allows 443 out and 5432 to the DB.
+    VPC endpoints would reduce NAT traffic (not added). OK as documented.
+  - *Alarm sources:* metric filters match strings the app actually logs (`event=vendor_rejected`, `event=dispatch_stall`,
+    `event=worker_error`, `event=call_unknown`, `event=quarantined`, `event=claims_quarantined`,
+    `event=channel_held_for_reconciliation`, `event=protection_required_failed`, `unhandled error`); Container Insights
+    `RunningTaskCount` (ClusterName, ServiceName) and `AWS/SQS` DLQ depth. OK.

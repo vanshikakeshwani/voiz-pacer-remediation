@@ -11,7 +11,7 @@ Environment: MAX_CONCURRENCY (local in-flight limit), TRUNK_CHANNELS (licence, s
 LOG_PATH (optional file; logs always go to stdout), PACER_HEALTH_FILE (read by `python -m pacer.health`),
 DRAIN_DEADLINE_S (keep below the ECS stopTimeout, max 120 s on Fargate), ECS_AGENT_URI (set by ECS),
 REQUIRE_TASK_PROTECTION (refuse new calls if protection cannot be set), PACER_DRAIN_FILE (if this file appears the
-task drains and exits: deploy procedure), STALL_ALERT_S (event=dispatch_stall threshold, alarm source).
+task drains and exits; local hook only, see infra/README.md §3), STALL_ALERT_S (event=dispatch_stall threshold, alarm source).
 """
 import asyncio
 import os
