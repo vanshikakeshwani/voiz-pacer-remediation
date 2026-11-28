@@ -1,11 +1,63 @@
 # AI_LOG
 
-## Tools
+## Summary
+
+### How the work was done
+This was a **human-coordinated multi-model workflow**, not an automated agent integration. The participant drove every
+step:
+- **ChatGPT Plus** was used outside this repository for ideation, checkpoint planning, prompt generation, independent
+  criticism and technical review.
+- **Claude Code** was then prompted, one checkpoint at a time, to analyse the repository, implement, test, benchmark
+  and remediate infrastructure.
+- Results went back to the participant for review and approval before the next checkpoint. Neither model called the
+  other.
+
+### Tools
 | Tool | Model / version | Used for |
 |---|---|---|
-| Claude Code (desktop app, Code tab) | Claude Opus 5.5 (`claude-opus-5-5`) | Phase 1 investigation & ideation (this entry) |
-| checkov (local, offline) | as installed | Static scan of `infra/main.tf` and `Dockerfile` (input to judgement) |
-| terraform (local) | as installed | `terraform fmt -check` only (no `init`/`validate`: would download the provider) |
+| Claude Code (desktop app, Code tab) | Claude Opus 5.5 (`claude-opus-5-5`) | Repository analysis, implementation, regression tests, simulator experiments, infrastructure remediation, documentation |
+| ChatGPT Plus | as provided by the participant's subscription (version not recorded in this log) | Ideation, checkpoint planning, writing the checkpoint prompts, independent criticism and review (e.g. the ECS Exec finding, Entry 7) |
+| Claude Code subagents (web-fetch) | same session | Reading the AWS ECS Exec documentation and AWS Price List files |
+| Checkov 3.4.11, Terraform 1.17.2 (local) | — | Static scanning, `fmt`, `init -backend=false`, `validate` (inputs to judgement) |
+| Python 3.12.10 + pytest 9.2.0, Python 3.14.6 | — | Tests (3.12), simulator (3.14 with the calibrated runner) |
+
+### Human contributions (to be confirmed by the participant)
+This log records only what is visible in the Claude Code session. Two human contributions are visible here:
+- the approval gates between checkpoints;
+- the **PTP lifecycle business improvement** (REPORT.md §13), which came from human review. It is a design proposal,
+  not something an AI got wrong, and it is not implemented.
+
+Placeholders for the participant to complete (not filled in by the AI):
+- *External mentoring:* `<who, when, and what guidance was given — to be completed by the participant>`
+- *Own contributions and understanding:* `<decisions the participant made or changed, and parts re-derived or
+  reviewed by hand — to be completed by the participant>`
+
+### The most important prompts (abridged; full summaries in each entry)
+1. **Phase 1:** *"Act as a senior platform engineer… investigation and solution ideation ONLY… treat incident
+   statements as hypotheses… do not present process-local synchronization as a complete distributed solution… do not
+   invent evidence."* (Entry 1)
+2. **CP2:** *"Make borrower eligibility and compliance enforceable correctness invariants, regardless of stale queue
+   entries or multiple scheduler replicas… Revisit CP1's unexpected-exception retry behaviour. Delaying a retry does
+   not itself establish that an uncertain previous call has ended."* (Entry 3)
+3. **CP3:** *"Respect the telephony vendor's shared 40-channel capacity and 30-starts-per-rolling-minute limit…
+   Prevent rejected calls from consuming borrower attempts… Do not claim SQLite or coroutine tests alone prove AWS
+   multi-pod correctness."* (Entry 4)
+4. **CP4:** *"RUNNING → DRAINING → STOPPED… Fargate stopTimeout is capped at 120 seconds, while calls can last 600
+   seconds… Avoid restarting healthy workers merely because the calling window is closed."* (Entry 5)
+5. **CP5 closure:** *"An independent ChatGPT review identified a potential inconsistency: … ECS Exec … read-only root
+   filesystem. Verify this finding… Prefer preserving read-only filesystem hardening."* (Entry 7)
+
+### Where the AI was wrong or incomplete, and how it was caught
+| # | Mistake | How it was caught | Fix |
+|---|---|---|---|
+| 1 | **Misleading 429 reproduction.** The first repro reported "3 CDRs, 0 × 429" for a saturated trunk, which suggested the 429 path was fine. | The output contradicted the scenario's own setup. | The injected starts had aged out of the vendor window, because of host timer granularity. Corrected repro: 0 CDRs, 3 × 429, attempts = 3 (Entry 1). |
+| 2 | **Unexamined host timing.** The first baseline ran on the default Windows timer, which distorts the simulator about 900× per DB round-trip. | Measured directly after mistake 1. | Added the calibrated runner. Both batches are kept and labelled. |
+| 3 | **Misread "stuck" borrowers at simulation end.** Phase 1 predicted `stuck_in_progress ≈ 0` after the slot-leak fix, but it stayed at 40. | The after-fix run, compared with the existing `--hang-rate 0` baseline (also 39–40). | They were calls in flight when the simulator stops at 20:00, not a leak. The metric only became meaningful after the 19:00 gate (CP2: 0). |
+| 4 | **Unsafe retry of uncertain outcomes.** CP1 retried "unknown outcome" calls after the normal backoff. | The reviewer's CP2 prompt: a delay does not prove the first call ended. | Changed to quarantine; never auto-redial (Entry 3). |
+| 5 | **Thundering herd** in the first trunk budget: every channel release woke all waiters. | The concurrency-120 stress run dialed less than the default run. | FIFO single wake-up. Repeated runs then showed that one apparent throughput drop was noise (Entry 4). |
+| 6 | **Transaction bug**: rollback on "no row matched" on a shared connection, and `BEGIN` inside an open transaction. | Caught by existing CP2 tests. | Commit on no-match; SAVEPOINT nesting (Entry 4). |
+| 7 | **ECS Exec vs read-only root filesystem.** My CP5 deploy procedure relied on ECS Exec, which AWS documents as unsupported with `readonlyRootFilesystem`. I had partly added it to satisfy a Checkov rule. | **Found by the independent ChatGPT review.** I verified it against the AWS ECS Exec documentation. | Removed ECS Exec, kept the read-only filesystem, and rewrote the deploy procedure (Entry 7). |
+| 8 | Smaller slips: an over-specified test, test-fixture timing, shell quoting, and a Dockerfile `--require-hashes` fallback that silently disabled hash checking. | Listed in their entries. | Fixed in place. |
 
 ---
 
@@ -559,3 +611,40 @@ are not installed; the image was not built (left as a documented limitation). `.
 - 5 Checkov findings remain as documented exceptions; `CKV_AWS_224` is now not applicable (no ECS Exec).
 - Postgres/SQS adapters, production drain flag, CDR reconciliation, US data migration/deletion and credential rotation
   remain open.
+
+---
+
+## Entry 8 — Checkpoint 6: final verification, report, cost estimate, documentation
+
+**Date:** 2026-11-28 · **Model:** Claude Opus 5.5 (`claude-opus-5-5`) in Claude Code (desktop)
+**Prompt (summary):** "Final verification and documentation (40 min): full pytest; final calibrated matrix (default s7/s11
+with repeats, replicas 3, hang 0.05, concurrency 120, concurrency 20 vs 40) against reused original baselines; REPORT.md
+≤ 6 pages with RCA, claims, unreported issues, fixes, trade-offs, results, infrastructure, alarms, scaling, AWS cost
+(official Mumbai prices where verifiable), future architecture incl. the human-suggested PTP lifecycle (not implemented);
+finalise AI_LOG and README; integrity checks; commit. No new features."
+
+**Commands**
+```
+python bench/tools/run.py pytest -q -p no:cacheprovider          # 93 passed
+PY=<py3.14> bash bench/run_matrix.sh bench/final final            # 11 runs, 36-38 s each, 2026-11-28 ~13:59-14:06 IST
+python bench/tools/consolidate.py > bench/final/SUMMARY.md        # original vs final
+terraform -chdir=infra fmt -check ; terraform -chdir=infra validate
+```
+Pricing: web-fetch subagents read the official AWS Price List files for ap-south-1 (publication 2026-11-25); Fargate,
+VPC endpoint and CloudWatch SKUs were then parsed locally from the saved JSON (exact values, not summaries). RDS (file
+> 10 MB) and NAT Gateway (in the EC2 offer) could not be verified, so the report shows them as illustrative ranges.
+
+**Results:** all 11 final runs have 0 duplicates, 0 calls after PTP, 0 over-cap, 0 out-of-window, 0 stuck, 0 wasted
+attempts, 0 PII log lines, 0 worker errors, peak 40 channels / 30 starts; default s7 dials 2,092 → 11,664 (5.6×), right-party
+contacts 578 → 4,154 (7.2×), PTP borrowers 223 → 1,344 (6.0×). `bench/final/SUMMARY.md`, REPORT.md §8.
+
+**AI mistakes found in this checkpoint (genuine)**
+1. My first draft of the scaling section computed hourly rates from the 13:00 / 18:00 hours (≈ 545 and ≈ 1,110/h) but
+   described them as day averages; recomputed from the daily totals over the 11-hour window (≈ 560 and ≈ 1,140/h) and
+   adjusted the Little's-law hold time (127–129 s) and the 2× requirement.
+2. Price lookups through the fetch tool returned model summaries for parts of large files; I did not use summary values
+   for the verified table and parsed the saved files instead.
+
+**Limitations:** RDS and NAT prices unverified; REPORT length estimated from word count (~3,900 words incl. tables), not
+from a rendered PDF; the participant's own contributions and any external mentoring are placeholders in the Summary for
+the participant to complete.

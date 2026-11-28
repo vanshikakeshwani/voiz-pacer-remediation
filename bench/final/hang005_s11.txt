@@ -1,0 +1,38 @@
+### hang005_s11: python -m sim.run_campaign --hang-rate 0.05 --seed 11
+
+=========== CAMPAIGN DAY REPORT ===========
+borrowers                        8000
+dials_placed                     10374
+vendor_429s                      9
+reached_rpc                      3734
+ptp_borrowers                    1201
+never_dialed                     1
+status_counts                    {'pending': 5985, 'done': 2015}
+stuck_in_progress                0
+---- compliance / customer harm ----
+dup_dials_within_10min           0
+dials_after_ptp                  0
+borrowers_over_attempt_cap       0
+out_of_window_dials              0
+latest_dial                      2026-11-24 18:58:59.940840+05:30
+attempts_burned_without_dial     0
+log_lines_with_phone_numbers     0
+---- capacity ----
+  hour   dials  max_queue_depth
+     7       0                0
+     8    1012              477
+     9     981              676
+    10     942              667
+    11     956              676
+    12     983              678
+    13     881              662
+    14     946              663
+    15     919              621
+    16     954              678
+    17     924              637
+    18     876              681
+    19       0                0
+===========================================
+
+wall=37s worker_unhandled_errors=0
+max_channels_in_use=40 max_starts_in_window=30 vendor_rejected_events=9 channels_held_for_reconciliation=0 claim_rejected=3506 compliance_deferred=2 call_timeouts=533

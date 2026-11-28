@@ -1,0 +1,38 @@
+### conc20_hang0_s7: python -m sim.run_campaign --concurrency 20 --hang-rate 0 --seed 7
+
+=========== CAMPAIGN DAY REPORT ===========
+borrowers                        8000
+dials_placed                     6138
+vendor_429s                      0
+reached_rpc                      2428
+ptp_borrowers                    709
+never_dialed                     1956
+status_counts                    {'pending': 6760, 'done': 1240}
+stuck_in_progress                0
+---- compliance / customer harm ----
+dup_dials_within_10min           0
+dials_after_ptp                  0
+borrowers_over_attempt_cap       0
+out_of_window_dials              0
+latest_dial                      2026-11-24 18:59:01.451520+05:30
+attempts_burned_without_dial     0
+log_lines_with_phone_numbers     0
+---- capacity ----
+  hour   dials  max_queue_depth
+     7       0                0
+     8     608              663
+     9     587              664
+    10     538              693
+    11     556              653
+    12     526              692
+    13     564              676
+    14     563              654
+    15     577              674
+    16     530              685
+    17     551              685
+    18     538              686
+    19       0                0
+===========================================
+
+wall=37s worker_unhandled_errors=0
+max_channels_in_use=20 max_starts_in_window=30 vendor_rejected_events=0 channels_held_for_reconciliation=0 claim_rejected=2844 compliance_deferred=0 call_timeouts=0

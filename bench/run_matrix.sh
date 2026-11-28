@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reproduce a benchmark batch with the calibrated harness.
-# Usage (from repo root):  PY=/path/to/python bash bench/run_matrix.sh <out_dir> [baseline|cp1]
+# Usage (from repo root):  PY=/path/to/python bash bench/run_matrix.sh <out_dir> [baseline|cp1|cp2|cp3|cp4|final]
 # Logs (*.log contain borrower PII from the original code) are written to $LOGDIR, never into bench/.
 set -u
 OUT=${1:?out dir}; SET=${2:-baseline}; PY=${PY:-python}; LOGDIR=${LOGDIR:-${TMPDIR:-/tmp}/voiz-bench-logs}
@@ -25,6 +25,12 @@ case $SET in
     run hang005_s11 --hang-rate 0.05 --seed 11; run hang0_s7 --hang-rate 0 --seed 7 ;;
   cp4)
     run default_s7 --seed 7; run default_s11 --seed 11 ;;
+  final)
+    run default_s7 --seed 7; run default_s7_rep2 --seed 7; run default_s11 --seed 11; run default_s11_rep2 --seed 11
+    run replicas3_s7 --replicas 3 --seed 7; run hang005_s11 --hang-rate 0.05 --seed 11
+    run conc120_s7 --concurrency 120 --seed 7; run conc20_s7 --concurrency 20 --seed 7
+    run hang0_s7 --hang-rate 0 --seed 7; run conc20_hang0_s7 --concurrency 20 --hang-rate 0 --seed 7
+    run conc120_hang0_s7 --concurrency 120 --hang-rate 0 --seed 7 ;;
   cp3)
     run default_s7 --seed 7; run default_s11 --seed 11; run replicas3_s7 --replicas 3 --seed 7
     run hang005_s11 --hang-rate 0.05 --seed 11; run conc120_s7 --concurrency 120 --seed 7 ;;
