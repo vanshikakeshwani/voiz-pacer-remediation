@@ -3,34 +3,25 @@
 ## Summary
 
 ### How the work was done
-This was a **human-coordinated multi-model workflow**, not an automated agent integration. The participant drove every
-step:
-- **ChatGPT Plus** was used outside this repository for ideation, checkpoint planning, prompt generation, independent
-  criticism and technical review.
-- **Claude Code** was then prompted, one checkpoint at a time, to analyse the repository, implement, test, benchmark
-  and remediate infrastructure.
-- Results went back to the participant for review and approval before the next checkpoint. Neither model called the
-  other.
+This was a **human-coordinated multi-model workflow**, not an automated agent integration. Neither model called or
+directed the other; each checkpoint was run manually and reviewed before the next one started.
+- **Claude Code** was the primary implementation tool: repository analysis, implementation, regression tests,
+  simulator experiments, infrastructure remediation and documentation.
+- **ChatGPT Plus** was used outside this repository for ideation, prompt development and independent review (for
+  example the ECS Exec finding, Entry 7).
+- **External technical guidance** contributed to planning and review.
+- **Human review** also produced the PTP lifecycle business improvement (REPORT.md §13). It is a future business-design
+  proposal, not a correction of an AI mistake, and it was **not implemented**: current behaviour is unchanged because
+  the protected harness counts any call after a PTP as a violation.
 
 ### Tools
 | Tool | Model / version | Used for |
 |---|---|---|
 | Claude Code (desktop app, Code tab) | Claude Opus 5.5 (`claude-opus-5-5`) | Repository analysis, implementation, regression tests, simulator experiments, infrastructure remediation, documentation |
-| ChatGPT Plus | as provided by the participant's subscription (version not recorded in this log) | Ideation, checkpoint planning, writing the checkpoint prompts, independent criticism and review (e.g. the ECS Exec finding, Entry 7) |
+| ChatGPT Plus | version not recorded in this log | Ideation, prompt development, independent criticism and review (e.g. the ECS Exec finding, Entry 7) |
 | Claude Code subagents (web-fetch) | same session | Reading the AWS ECS Exec documentation and AWS Price List files |
 | Checkov 3.4.11, Terraform 1.17.2 (local) | — | Static scanning, `fmt`, `init -backend=false`, `validate` (inputs to judgement) |
 | Python 3.12.10 + pytest 9.2.0, Python 3.14.6 | — | Tests (3.12), simulator (3.14 with the calibrated runner) |
-
-### Human contributions (to be confirmed by the participant)
-This log records only what is visible in the Claude Code session. Two human contributions are visible here:
-- the approval gates between checkpoints;
-- the **PTP lifecycle business improvement** (REPORT.md §13), which came from human review. It is a design proposal,
-  not something an AI got wrong, and it is not implemented.
-
-Placeholders for the participant to complete (not filled in by the AI):
-- *External mentoring:* `<who, when, and what guidance was given — to be completed by the participant>`
-- *Own contributions and understanding:* `<decisions the participant made or changed, and parts re-derived or
-  reviewed by hand — to be completed by the participant>`
 
 ### The most important prompts (abridged; full summaries in each entry)
 1. **Phase 1:** *"Act as a senior platform engineer… investigation and solution ideation ONLY… treat incident
@@ -646,5 +637,5 @@ contacts 578 → 4,154 (7.2×), PTP borrowers 223 → 1,344 (6.0×). `bench/fina
    for the verified table and parsed the saved files instead.
 
 **Limitations:** RDS and NAT prices unverified; REPORT length estimated from word count (~3,900 words incl. tables), not
-from a rendered PDF; the participant's own contributions and any external mentoring are placeholders in the Summary for
-the participant to complete.
+from a rendered PDF. (The Summary's unfilled human-contribution placeholders written at this checkpoint were later
+replaced by the workflow attribution statement in the final documentation cleanup.)

@@ -12,6 +12,28 @@ that prove them, and the benchmark evidence.
 > nothing ran on AWS. Postgres and SQS production adapters, an automated production drain control and vendor CDR
 > reconciliation are **not implemented** (see REPORT.md §14).
 
+## Results at a glance
+
+These are simulator results from the local calibrated harness, not production measurements. The throughput figures
+are averages of two runs of the default scenario (seed 7, 8,000 synthetic borrowers). Full evidence for every scenario
+and seed: [bench/final/SUMMARY.md](bench/final/SUMMARY.md).
+
+| Metric (default scenario, seed 7, mean of 2 runs) | Original | Final | Improvement |
+|---|---|---|---|
+| Daily dials | 2,092 | 11,664 | 5.6× |
+| Right-party contacts | 578 | 4,154 | 7.2× |
+| Promise-to-pay borrowers | 223 | 1,344 | 6.0× |
+
+- **Tests:** 93/93 passing.
+- **Correctness:** 11/11 final simulator runs had zero measured correctness violations: duplicate dials within
+  10 minutes, calls after a PTP, borrowers over the attempt cap, out-of-window dials, stuck borrowers, attempts burned
+  without a dial, and log lines with phone numbers.
+- **Trunk limits:** in the final experiments, the pacer's shared trunk budget never had more than the 40 licensed
+  channels in use or 30 call starts in its rolling window (logged maxima: 40 and 30). The mock vendor still rejected
+  0–14 starts per run-day, a timing artefact of the time-compressed simulator. Each rejection was refunded and backed
+  off.
+- **Terraform:** `fmt -check` and `validate` passed locally (no plan or apply).
+
 ## Architecture (after the fixes)
 
 ```
@@ -25,8 +47,8 @@ that prove them, and the benchmark evidence.
 ```
 
 The trunk budget and claims live in the database so several processes can share them; in this repository the database
-is an in-memory SQLite stand-in (one process), which is why production runs a single dialer until a Postgres adapter
-exists.
+is an in-memory SQLite stand-in (one process). The proposed production configuration uses a single dialer until the
+shared PostgreSQL and SQS adapters are implemented.
 
 ## Requirements
 
@@ -70,8 +92,9 @@ python bench/tools/run.py pytest -q -p no:cacheprovider   # same, with the IST s
 ```
 Test files: `test_worker_lifecycle.py` (slot leak), `test_claiming_compliance.py` (duplicates, 19:00 window),
 `test_trunk_attempts_logging.py` (trunk budget, 429 attempts, PII), `test_shutdown_health.py` (drain, task protection,
-health), `test_ops_hooks.py` (deploy hooks). Each checkpoint's tests were committed *before* its fix; the failing
-results are in `bench/checkpoints/cp*/tests_before_fix.txt`.
+health), `test_ops_hooks.py` (deploy hooks). Regression tests for checkpoints 1–4 were committed before their
+corresponding fixes. Five additional infrastructure hook tests were added during checkpoint 5, after the corresponding
+implementation. The failing pre-fix results for checkpoints 1–4 are in `bench/checkpoints/cp*/tests_before_fix.txt`.
 
 ## Simulator and benchmarks
 
@@ -114,8 +137,10 @@ Never run `terraform apply` from this repository. Details and remaining findings
 ## Known limitations (summary; full list in REPORT.md §14)
 
 - No Postgres / SQS adapters: claims and the trunk budget are proven on SQLite in one process; multi-pod behaviour is
-  designed and argued, not executed. Production therefore runs one dialer.
+  designed and argued, not executed. The proposed production configuration therefore uses a single dialer until the
+  shared PostgreSQL and SQS adapters are implemented.
 - No vendor CDR reconciliation; quarantined borrowers and `unknown` channel leases need manual reconciliation.
-- No automated production drain control; deploys rely on the calling window plus ECS task protection.
+- No automated production drain control; the proposed deploy procedure relies on the calling window plus ECS task
+  protection.
 - Attempts are counted per lifetime, not per day.
 - Docker image not built here (no Docker on the host); AWS behaviour (IAM, task protection, Fargate volumes) unverified.
