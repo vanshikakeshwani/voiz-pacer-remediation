@@ -18,11 +18,15 @@ def ist(h, m=0, s=0, day=24):
 
 
 class ManualClock(SimClock):
-    """now() moves only when code under test sleeps (or the test calls set())."""
+    """now() moves only when code under test sleeps (or the test calls set()).
 
-    def __init__(self, start=T0, speed=SPEED):
+    real_sleep=True makes sleeps also take real time (s / speed) so a test can observe or cancel a waiter.
+    """
+
+    def __init__(self, start=T0, speed=SPEED, real_sleep=False):
         super().__init__(start, speed)
         self._now = start
+        self.real_sleep = real_sleep
 
     def now(self):
         return self._now
@@ -31,8 +35,9 @@ class ManualClock(SimClock):
         self._now = dt
 
     async def sleep(self, sim_seconds):
-        self._now += timedelta(seconds=max(sim_seconds, 0))
-        await asyncio.sleep(0)
+        s = max(sim_seconds, 0)
+        await asyncio.sleep(s / self.speed if self.real_sleep else 0)
+        self._now += timedelta(seconds=s)
 
 
 class ScriptedVendor:
@@ -53,14 +58,17 @@ class ScriptedVendor:
             raise TelephonyError("503 carrier unavailable")
         if step == "boom":
             raise RuntimeError("unexpected client bug after the request was sent")
+        if step == "boom_pii":
+            raise RuntimeError(f"callee {phone} rejected by carrier")
         return CallResult(step, 30.0)
 
 
-def make(script=(), capacity=2, borrowers=1, clock=None, vendor=None, next_at=None, **cfg):
+def make(script=(), capacity=2, borrowers=1, clock=None, vendor=None, next_at=None,
+         name="Test Borrower", phone="0000000000", amount=1, **cfg):
     clock = clock or ManualClock()
     store = Store(clock)
-    store.seed([{"id": i, "lender_id": "TEST", "name": "Test Borrower", "phone": "0000000000",
-                 "amount_due": 1, "next_attempt_at": (next_at or clock.now()).isoformat()}
+    store.seed([{"id": i, "lender_id": "TEST", "name": name, "phone": phone,
+                 "amount_due": amount, "next_attempt_at": (next_at or clock.now()).isoformat()}
                 for i in range(1, borrowers + 1)])
     queue = asyncio.Queue()
     vendor = vendor or ScriptedVendor(script)
