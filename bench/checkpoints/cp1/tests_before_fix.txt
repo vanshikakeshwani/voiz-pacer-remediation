@@ -1,0 +1,44 @@
+# pytest on ORIGINAL pacer (commit 788968a) + new tests, Python 3.12.10 / pytest 9.2.0
+# cmd: python bench/tools/run.py pytest -q -p no:cacheprovider -rA --tb=line
+E   asyncio.exceptions.CancelledError
+E   TimeoutError
+E   AssertionError: timed-out call must give its channel back
+E   AssertionError: must not be stranded in_progress
+E   assert None is not None
+E   AssertionError: assert None == 'timeout'
+E   AssertionError: only 2/6 dials, free slots 0/2
+ERROR    pacer.dispatcher:dispatcher.py:79 worker 1: unhandled error for borrower 2
+ERROR    pacer.dispatcher:dispatcher.py:79 worker 0: unhandled error for borrower 1
+E   assert (0 == 1)
+E   assert (0 == 1)
+E   AssertionError: assert ('in_progress' == 'pending'
+E   assert 0 == 1
+E   AssertionError: single worker stalled after an exception: 1/2 dials
+ERROR    pacer.dispatcher:dispatcher.py:79 worker 0: unhandled error for borrower 1
+E   assert (0 == 1)
+E   Failed: DID NOT RAISE RuntimeError
+WARNING  pacer.dispatcher:dispatcher.py:55 dial failed borrower=1 phone=0000000000 err=503 carrier unavailable
+PASSED tests/test_compliance.py::test_mid_morning_is_callable
+PASSED tests/test_compliance.py::test_late_night_is_blocked
+PASSED tests/test_compliance.py::test_early_morning_is_blocked
+PASSED tests/test_compliance.py::test_attempt_cap
+PASSED tests/test_retry.py::test_backoff_grows
+PASSED tests/test_slots.py::test_acquire_release
+PASSED tests/test_worker_lifecycle.py::test_every_outcome_path_returns_the_slot[no_answer]
+PASSED tests/test_worker_lifecycle.py::test_every_outcome_path_returns_the_slot[503]
+PASSED tests/test_worker_lifecycle.py::test_every_outcome_path_returns_the_slot[429]
+PASSED tests/test_worker_lifecycle.py::test_cancelled_acquire_does_not_consume_a_slot
+FAILED tests/test_worker_lifecycle.py::test_hung_call_times_out_without_escaping_handle
+FAILED tests/test_worker_lifecycle.py::test_slot_recovered_after_timed_out_call
+FAILED tests/test_worker_lifecycle.py::test_borrower_state_after_timeout_is_retryable_not_stuck
+FAILED tests/test_worker_lifecycle.py::test_attempt_row_finalised_after_timeout
+FAILED tests/test_worker_lifecycle.py::test_real_mock_vendor_hang_matches_vendor_cdr
+FAILED tests/test_worker_lifecycle.py::test_successive_timeouts_do_not_permanently_lose_capacity
+FAILED tests/test_worker_lifecycle.py::test_every_outcome_path_returns_the_slot[hang]
+FAILED tests/test_worker_lifecycle.py::test_every_outcome_path_returns_the_slot[boom]
+FAILED tests/test_worker_lifecycle.py::test_unexpected_exception_during_dial_is_uncertain_not_blindly_retried
+FAILED tests/test_worker_lifecycle.py::test_failure_before_dial_releases_slot_and_borrower_without_calling_vendor
+FAILED tests/test_worker_lifecycle.py::test_worker_survives_exception_and_keeps_processing
+FAILED tests/test_worker_lifecycle.py::test_cancelled_worker_returns_its_slot
+FAILED tests/test_worker_lifecycle.py::test_double_release_is_rejected_and_never_over_frees
+13 failed, 10 passed in 10.71s
