@@ -1,0 +1,84 @@
+# pytest on CP1 code (2a97a51) + CP2 tests, Python 3.12.10 / pytest 9.2.0
+# cmd: python bench/tools/run.py pytest -q -p no:cacheprovider -rA --tb=line
+E   assert [1, 1] == [1]
+E   AttributeError: 'Store' object has no attribute 'claim'
+E   assert [1, 1] == [1]
+E   assert [1, 1] == [1]
+E   assert [1, 1] == [1]
+E   assert [1] == []
+E   assert [1] == []
+E   assert [1, 1, 1, 1, 1, 1, ...] == [1, 2, 3, 4, 5, 6, ...]
+E   assert 1 == 0
+E   assert [1, 1, 1, 2, 2, 2, ...] == [1, 2, 3, 4, 5, 6, ...]
+E   AttributeError: 'Store' object has no attribute 'quarantine_expired_claims'
+E   AttributeError: 'Store' object has no attribute 'claim'
+E   assert [1, 1] == [1]
+ERROR    pacer.dispatcher:dispatcher.py:94 dial outcome unknown borrower=1 attempt_id=1
+E   AssertionError: assert True is False
+E   AssertionError: assert True is False
+E   AssertionError: assert True is False
+E   AssertionError: assert True is False
+E   AssertionError: assert False is True
+E   AssertionError: assert True is False
+E   Failed: DID NOT RAISE ValueError
+E   assert [1] == []
+E   assert [1] == []
+E   assert [1] == []
+E   assert 1 == 0
+WARNING  pacer.dispatcher:dispatcher.py:85 dial failed borrower=1 phone=0000000000 err=503 carrier unavailable
+ERROR    pacer.dispatcher:dispatcher.py:94 dial outcome unknown borrower=1 attempt_id=1
+ERROR    pacer.dispatcher:dispatcher.py:94 dial outcome unknown borrower=1 attempt_id=1
+ERROR    pacer.dispatcher:dispatcher.py:94 dial outcome unknown borrower=1 attempt_id=1
+PASSED tests/test_claiming_compliance.py::test_window_boundaries_ist[7-59-False]
+PASSED tests/test_claiming_compliance.py::test_window_boundaries_ist[8-0-True]
+PASSED tests/test_claiming_compliance.py::test_window_boundaries_ist[18-59-True]
+PASSED tests/test_claiming_compliance.py::test_window_is_evaluated_in_ist_for_utc_timestamps[2-29-False]
+PASSED tests/test_claiming_compliance.py::test_window_is_evaluated_in_ist_for_utc_timestamps[13-29-True]
+PASSED tests/test_compliance.py::test_mid_morning_is_callable
+PASSED tests/test_compliance.py::test_late_night_is_blocked
+PASSED tests/test_compliance.py::test_early_morning_is_blocked
+PASSED tests/test_compliance.py::test_attempt_cap
+PASSED tests/test_retry.py::test_backoff_grows
+PASSED tests/test_slots.py::test_acquire_release
+PASSED tests/test_worker_lifecycle.py::test_hung_call_times_out_without_escaping_handle
+PASSED tests/test_worker_lifecycle.py::test_slot_recovered_after_timed_out_call
+PASSED tests/test_worker_lifecycle.py::test_borrower_state_after_timeout_is_retryable_not_stuck
+PASSED tests/test_worker_lifecycle.py::test_attempt_row_finalised_after_timeout
+PASSED tests/test_worker_lifecycle.py::test_real_mock_vendor_hang_matches_vendor_cdr
+PASSED tests/test_worker_lifecycle.py::test_successive_timeouts_do_not_permanently_lose_capacity
+PASSED tests/test_worker_lifecycle.py::test_every_outcome_path_returns_the_slot[no_answer]
+PASSED tests/test_worker_lifecycle.py::test_every_outcome_path_returns_the_slot[503]
+PASSED tests/test_worker_lifecycle.py::test_every_outcome_path_returns_the_slot[429]
+PASSED tests/test_worker_lifecycle.py::test_every_outcome_path_returns_the_slot[hang]
+PASSED tests/test_worker_lifecycle.py::test_every_outcome_path_returns_the_slot[boom]
+PASSED tests/test_worker_lifecycle.py::test_unexpected_exception_during_dial_is_uncertain_not_blindly_retried
+PASSED tests/test_worker_lifecycle.py::test_failure_before_dial_releases_slot_and_borrower_without_calling_vendor
+PASSED tests/test_worker_lifecycle.py::test_worker_survives_exception_and_keeps_processing
+PASSED tests/test_worker_lifecycle.py::test_cancelled_worker_returns_its_slot
+PASSED tests/test_worker_lifecycle.py::test_double_release_is_rejected_and_never_over_frees
+PASSED tests/test_worker_lifecycle.py::test_cancelled_acquire_does_not_consume_a_slot
+FAILED tests/test_claiming_compliance.py::test_concurrent_handles_of_same_borrower_dial_once
+FAILED tests/test_claiming_compliance.py::test_store_claim_has_exactly_one_winner
+FAILED tests/test_claiming_compliance.py::test_duplicate_items_processed_sequentially_dial_once
+FAILED tests/test_claiming_compliance.py::test_stale_item_after_ptp_never_redials_or_reopens
+FAILED tests/test_claiming_compliance.py::test_stale_item_after_borrower_became_ineligible
+FAILED tests/test_claiming_compliance.py::test_retry_time_not_reached_is_not_dialed
+FAILED tests/test_claiming_compliance.py::test_attempt_cap_enforced_at_dispatch
+FAILED tests/test_claiming_compliance.py::test_multiple_scheduler_replicas_enqueue_each_borrower_once
+FAILED tests/test_claiming_compliance.py::test_scheduler_reenqueues_after_lost_message_lease_expires
+FAILED tests/test_claiming_compliance.py::test_end_to_end_workers_dial_each_borrower_once_with_duplicates_in_queue
+FAILED tests/test_claiming_compliance.py::test_cancel_after_claim_is_quarantined_not_redialed
+FAILED tests/test_claiming_compliance.py::test_old_claim_owner_cannot_overwrite_newer_claim
+FAILED tests/test_claiming_compliance.py::test_unknown_outcome_after_dial_is_quarantined_not_retried
+FAILED tests/test_claiming_compliance.py::test_window_boundaries_ist[19-0-False]
+FAILED tests/test_claiming_compliance.py::test_window_boundaries_ist[19-1-False]
+FAILED tests/test_claiming_compliance.py::test_window_boundaries_ist[19-20-False]
+FAILED tests/test_claiming_compliance.py::test_window_boundaries_ist[19-41-False]
+FAILED tests/test_claiming_compliance.py::test_window_is_evaluated_in_ist_for_utc_timestamps[2-30-True]
+FAILED tests/test_claiming_compliance.py::test_window_is_evaluated_in_ist_for_utc_timestamps[13-30-False]
+FAILED tests/test_claiming_compliance.py::test_naive_timestamp_is_rejected - ...
+FAILED tests/test_claiming_compliance.py::test_item_queued_before_1900_dispatched_after_is_deferred_without_attempt
+FAILED tests/test_claiming_compliance.py::test_worker_waiting_for_capacity_across_cutoff_does_not_dial
+FAILED tests/test_claiming_compliance.py::test_dispatch_guard_blocks_call_that_vendor_would_stamp_after_1900
+FAILED tests/test_claiming_compliance.py::test_scheduler_does_not_enqueue_outside_window
+24 failed, 28 passed in 1.42s
