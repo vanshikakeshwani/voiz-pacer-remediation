@@ -5,10 +5,10 @@ Runs as N replicas (one per pacer pod) for high availability.
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from .clock import SimClock
-from .compliance import within_calling_window
+from .compliance import can_start_call
 from .config import PacerConfig
 from .store import Store
 
@@ -31,13 +31,20 @@ class Scheduler:
 
     async def tick(self) -> int:
         now = self.clock.now()
-        if not within_calling_window(now, self.cfg):
+        expired = await self.store.quarantine_expired_claims(now)
+        if expired:
+            log.warning("%s quarantined %d expired claims (outcome unknown, needs reconciliation)",
+                        self.name, expired)
+        if not can_start_call(now, self.cfg):
             return 0
         if self.queue.qsize() >= self.cfg.queue_high_watermark:
             return 0
-        due = await self.store.fetch_due(now, self.cfg.max_attempts_per_day, self.cfg.batch_size)
-        for b in due:
-            await self.queue.put(QueueItem(b.id, now))
+        # Enqueue lease: replicas get disjoint batches and items still in the queue are not re-added.
+        # Correctness does not depend on this (the dispatcher's claim does); it removes queue waste.
+        lease = now + timedelta(seconds=self.cfg.enqueue_lease_s)
+        due = await self.store.reserve_due(now, self.cfg.max_attempts_per_day, self.cfg.batch_size, lease)
+        for bid in due:
+            await self.queue.put(QueueItem(bid, now))
         if due:
             log.info("%s enqueued %d borrowers (queue=%d)", self.name, len(due), self.queue.qsize())
         return len(due)

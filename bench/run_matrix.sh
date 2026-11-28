@@ -17,4 +17,7 @@ case $SET in
     run conc20_hang0_s7 --concurrency 20 --hang-rate 0 --seed 7 ;;
   cp1)
     run default_s7 --seed 7; run default_s11 --seed 11; run hang005_s11 --hang-rate 0.05 --seed 11 ;;
+  cp2)
+    run default_s7 --seed 7; run default_s11 --seed 11; run replicas3_s7 --replicas 3 --seed 7
+    run hang005_s11 --hang-rate 0.05 --seed 11; run hang0_s7 --hang-rate 0 --seed 7 ;;
 esac

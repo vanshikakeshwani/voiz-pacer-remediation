@@ -2,14 +2,25 @@
 
 Production uses Postgres (RDS). The simulator uses SQLite in-memory with an
 artificial await on every call to model network round-trips to the DB.
-Timestamps are stored as ISO-8601 strings in IST.
+Timestamps are stored as ISO-8601 strings normalised to IST, so string order = time order.
+
+Claiming (Checkpoint 2): the database row is the single source of truth for "who may call this
+borrower now". A claim is ONE conditional UPDATE: it succeeds for exactly one caller and, in the
+same statement, reserves the attempt (attempts + 1), bumps a fencing token and sets a lease.
+Every later write about that call is conditioned on the token, so a stale worker cannot overwrite
+a newer owner's state. SQLite runs each statement atomically; in Postgres the same UPDATE ...
+WHERE status = 'pending' ... RETURNING is atomic under READ COMMITTED (the WHERE is re-checked on
+the locked row), so the guarantee carries over to several pods. A process-local lock is not used.
+
+Statuses: pending | in_progress (claimed) | done (terminal) | quarantined (outcome unknown:
+needs reconciliation against vendor CDRs before any new call; never auto-redialed).
 """
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 from typing import List, Optional
 
-from .clock import SimClock
+from .clock import IST, SimClock
 
 DB_ROUNDTRIP_S = 0.02  # sim seconds per query (~20 ms)
 
@@ -20,10 +31,14 @@ CREATE TABLE borrowers (
     name            TEXT NOT NULL,
     phone           TEXT NOT NULL,
     amount_due      INTEGER NOT NULL,
-    status          TEXT NOT NULL DEFAULT 'pending',   -- pending | in_progress | done
+    status          TEXT NOT NULL DEFAULT 'pending',   -- pending | in_progress | done | quarantined
     attempts        INTEGER NOT NULL DEFAULT 0,
     next_attempt_at TEXT NOT NULL,
-    last_outcome    TEXT
+    last_outcome    TEXT,
+    claim_owner     TEXT,                              -- worker that holds the claim
+    claim_token     INTEGER NOT NULL DEFAULT 0,        -- fencing token, +1 per claim
+    claim_until     TEXT,                              -- claim lease expiry
+    enqueued_until  TEXT                               -- scheduler enqueue lease (dedup)
 );
 CREATE TABLE call_attempts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -34,6 +49,13 @@ CREATE TABLE call_attempts (
     outcome     TEXT
 );
 """
+
+_CLEAR_CLAIM = "claim_owner = NULL, claim_until = NULL, enqueued_until = NULL"
+_OWNED = "id = ? AND claim_token = ? AND status = 'in_progress'"
+
+
+def _ts(dt: datetime) -> str:
+    return dt.astimezone(IST).isoformat()
 
 
 @dataclass
@@ -47,6 +69,10 @@ class Borrower:
     attempts: int
     next_attempt_at: str
     last_outcome: Optional[str]
+    claim_owner: Optional[str] = None
+    claim_token: int = 0
+    claim_until: Optional[str] = None
+    enqueued_until: Optional[str] = None
 
 
 class Store:
@@ -58,6 +84,11 @@ class Store:
 
     async def _rt(self):
         await self.clock.sleep(DB_ROUNDTRIP_S)
+
+    def _write(self, sql: str, args: tuple) -> int:
+        cur = self.db.execute(sql, args)
+        self.db.commit()
+        return cur.rowcount
 
     # ---- seeding -------------------------------------------------------
     def seed(self, rows: List[dict]) -> None:
@@ -79,54 +110,116 @@ class Store:
         rows = self.db.execute(
             "SELECT * FROM borrowers WHERE status = 'pending' AND next_attempt_at <= ?"
             " AND attempts < ? ORDER BY next_attempt_at, id LIMIT ?",
-            (now.isoformat(), max_attempts, limit),
+            (_ts(now), max_attempts, limit),
         ).fetchall()
         return [Borrower(**dict(r)) for r in rows]
 
-    # ---- writes --------------------------------------------------------
-    async def mark_in_progress(self, borrower_id: int) -> None:
-        await self._rt()
-        self.db.execute("UPDATE borrowers SET status = 'in_progress' WHERE id = ?", (borrower_id,))
-        self.db.commit()
+    # ---- scheduler: enqueue lease ---------------------------------------
+    async def reserve_due(self, now: datetime, max_attempts: int, limit: int, lease_until: datetime) -> List[int]:
+        """Atomically pick due borrowers not already enqueued and lease them for enqueueing.
 
-    async def increment_attempts(self, borrower_id: int) -> int:
+        Concurrent schedulers get disjoint sets. If a queue message is lost the lease simply
+        expires and the borrower is picked again. (Postgres: subquery with FOR UPDATE SKIP LOCKED.)
+        """
         await self._rt()
-        self.db.execute("UPDATE borrowers SET attempts = attempts + 1 WHERE id = ?", (borrower_id,))
+        n = _ts(now)
+        rows = self.db.execute(
+            "UPDATE borrowers SET enqueued_until = ? WHERE id IN ("
+            " SELECT id FROM borrowers WHERE status = 'pending' AND next_attempt_at <= ? AND attempts < ?"
+            " AND (enqueued_until IS NULL OR enqueued_until <= ?) ORDER BY next_attempt_at, id LIMIT ?)"
+            " RETURNING id",
+            (_ts(lease_until), n, max_attempts, n, limit),
+        ).fetchall()
         self.db.commit()
-        return self.db.execute("SELECT attempts FROM borrowers WHERE id = ?", (borrower_id,)).fetchone()[0]
+        return sorted(r[0] for r in rows)
 
+    # ---- dispatcher: claim lifecycle ---------------------------------------
+    async def claim(self, borrower_id: int, owner: str, now: datetime, max_attempts: int,
+                    lease_until: datetime) -> Optional[Borrower]:
+        """Claim the borrower and reserve one attempt, or return None if not eligible right now.
+
+        Eligible = pending (not claimed, not terminal, not quarantined), retry time reached, under the cap.
+        """
+        await self._rt()
+        row = self.db.execute(
+            "UPDATE borrowers SET status = 'in_progress', attempts = attempts + 1,"
+            " claim_owner = ?, claim_token = claim_token + 1, claim_until = ?, enqueued_until = NULL"
+            " WHERE id = ? AND status = 'pending' AND next_attempt_at <= ? AND attempts < ?"
+            " RETURNING *",
+            (owner, _ts(lease_until), borrower_id, _ts(now), max_attempts),
+        ).fetchall()
+        self.db.commit()
+        return Borrower(**dict(row[0])) if row else None
+
+    async def complete_claim(self, borrower_id: int, token: int, outcome: str,
+                             retry_at: Optional[datetime]) -> bool:
+        """Finish an owned claim: back to pending at retry_at, or terminal 'done' if retry_at is None."""
+        await self._rt()
+        if retry_at is None:
+            sql = f"UPDATE borrowers SET status = 'done', last_outcome = ?, {_CLEAR_CLAIM} WHERE {_OWNED}"
+            args = (outcome, borrower_id, token)
+        else:
+            sql = (f"UPDATE borrowers SET status = 'pending', next_attempt_at = ?, last_outcome = ?, {_CLEAR_CLAIM}"
+                   f" WHERE {_OWNED}")
+            args = (_ts(retry_at), outcome, borrower_id, token)
+        return self._write(sql, args) == 1
+
+    async def release_claim(self, borrower_id: int, token: int, retry_at: datetime, reason: str) -> bool:
+        """Give back a claim for a call that was NOT placed: refund the reserved attempt."""
+        await self._rt()
+        return self._write(
+            f"UPDATE borrowers SET status = 'pending', attempts = attempts - 1, next_attempt_at = ?,"
+            f" last_outcome = ?, {_CLEAR_CLAIM} WHERE {_OWNED}",
+            (_ts(retry_at), reason, borrower_id, token)) == 1
+
+    async def quarantine(self, borrower_id: int, token: int, outcome: str) -> bool:
+        """Outcome unknown (the vendor may have placed the call): park for reconciliation, never auto-redial."""
+        await self._rt()
+        return self._write(
+            f"UPDATE borrowers SET status = 'quarantined', last_outcome = ?, claim_until = NULL WHERE {_OWNED}",
+            (outcome, borrower_id, token)) == 1
+
+    async def quarantine_expired_claims(self, now: datetime) -> int:
+        """Claims whose lease ran out (worker crashed / was killed mid-call) -> quarantined."""
+        await self._rt()
+        return self._write(
+            "UPDATE borrowers SET status = 'quarantined', last_outcome = 'claim_expired', claim_until = NULL"
+            " WHERE status = 'in_progress' AND claim_until IS NOT NULL AND claim_until < ?",
+            (_ts(now),))
+
+    # ---- attempts audit ---------------------------------------------------
     async def insert_attempt(self, borrower_id: int, attempt_no: int, started_at: datetime) -> int:
         await self._rt()
         cur = self.db.execute(
             "INSERT INTO call_attempts (borrower_id, attempt_no, started_at) VALUES (?, ?, ?)",
-            (borrower_id, attempt_no, started_at.isoformat()),
+            (borrower_id, attempt_no, _ts(started_at)),
         )
         self.db.commit()
         return cur.lastrowid
 
     async def finish_attempt(self, attempt_id: int, ended_at: datetime, outcome: str) -> None:
         await self._rt()
-        self.db.execute(
-            "UPDATE call_attempts SET ended_at = ?, outcome = ? WHERE id = ?",
-            (ended_at.isoformat(), outcome, attempt_id),
-        )
-        self.db.commit()
+        self._write("UPDATE call_attempts SET ended_at = ?, outcome = ? WHERE id = ?",
+                    (_ts(ended_at), outcome, attempt_id))
+
+    # ---- legacy unfenced writes (kept for compatibility; the dispatcher no longer uses them) ----
+    async def mark_in_progress(self, borrower_id: int) -> None:
+        await self._rt()
+        self._write("UPDATE borrowers SET status = 'in_progress' WHERE id = ?", (borrower_id,))
+
+    async def increment_attempts(self, borrower_id: int) -> int:
+        await self._rt()
+        self._write("UPDATE borrowers SET attempts = attempts + 1 WHERE id = ?", (borrower_id,))
+        return self.db.execute("SELECT attempts FROM borrowers WHERE id = ?", (borrower_id,)).fetchone()[0]
 
     async def schedule_retry(self, borrower_id: int, at: datetime, outcome: str) -> None:
         await self._rt()
-        self.db.execute(
-            "UPDATE borrowers SET status = 'pending', next_attempt_at = ?, last_outcome = ? WHERE id = ?",
-            (at.isoformat(), outcome, borrower_id),
-        )
-        self.db.commit()
+        self._write("UPDATE borrowers SET status = 'pending', next_attempt_at = ?, last_outcome = ? WHERE id = ?",
+                    (_ts(at), outcome, borrower_id))
 
     async def close(self, borrower_id: int, outcome: str) -> None:
         await self._rt()
-        self.db.execute(
-            "UPDATE borrowers SET status = 'done', last_outcome = ? WHERE id = ?",
-            (outcome, borrower_id),
-        )
-        self.db.commit()
+        self._write("UPDATE borrowers SET status = 'done', last_outcome = ? WHERE id = ?", (outcome, borrower_id))
 
     # ---- reporting (sync, used by sim only) ----------------------------
     def snapshot(self) -> List[dict]:

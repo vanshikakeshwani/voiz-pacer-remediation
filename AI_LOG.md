@@ -141,3 +141,103 @@ day — the masked bugs predicted in Phase 1.
 - Pre-dial failures may over-count `attempts` (safe direction).
 - Unchanged by design (later checkpoints): duplicates/no atomic claim, compliance window, 429 burning attempts and hot
   re-queue, PII in logs, shutdown, infrastructure.
+
+---
+
+## Entry 3 — Checkpoint 2: atomic claiming, duplicate prevention and compliance
+
+**Date:** 2026-11-28 · **Model:** Claude Opus 5.5 (`claude-opus-5-5`) in Claude Code (desktop)
+**Prompt (summary):** "Checkpoint 2 (consolidated numbering): make eligibility and compliance enforceable invariants
+regardless of stale queue entries or multiple schedulers. Tests first (concurrent/sequential duplicates, stale after PTP or
+ineligibility, retry time, cap, scheduler replicas, IST boundaries 07:59/08:00/18:59/19:00/19:01, tz-aware inputs, queued
+before but dispatched after 19:00, waiting for capacity across the cutoff, cancellation after claim), run on CP1 first.
+Implement a DB conditional atomic claim with attempt reservation, ownership/fencing, lease expiry without blind redial,
+revisit CP1's unknown-outcome retry; strict IST [08:00, 19:00) with scheduler + final dispatch gates, revalidation after
+waiting, API-latency margin, deferral without attempt use. Verify on 5 scenarios; no trunk budget (CP3), no infra."
+
+**Files changed**
+- `pacer/store.py` — new columns `claim_owner`, `claim_token` (fencing), `claim_until` (lease), `enqueued_until`; methods
+  `claim` (one conditional `UPDATE … WHERE status='pending' AND next_attempt_at<=now AND attempts<cap RETURNING *`, which
+  also does `attempts+1`, `claim_token+1`, sets the lease), `complete_claim` / `release_claim` (refunds the attempt) /
+  `quarantine` (all conditioned on `id AND claim_token AND status='in_progress'`), `quarantine_expired_claims`,
+  `reserve_due` (scheduler enqueue lease); timestamps normalised to IST (`_ts`). Legacy unfenced writes kept, unused.
+- `pacer/dispatcher.py` — pre-check → slot → re-check → claim → audit row → final gate → dial → record under the token.
+- `pacer/compliance.py` — `within_calling_window` = `[start, end)` in IST with minutes, rejects naive datetimes;
+  `can_start_call` (window minus `dial_guard_s`); `next_window_start`.
+- `pacer/scheduler.py` — reaps expired claims into quarantine, `can_start_call` gate, `reserve_due` instead of `fetch_due`.
+- `pacer/config.py` — `enqueue_lease_s=1200`, `claim_lease_margin_s=300`, `dial_guard_s=60`.
+- `pacer/retry.py` — `error` removed from `RETRYABLE` (now quarantined).
+- Tests: `tests/test_claiming_compliance.py` (20 functions / 29 cases), `tests/pacer_testkit.py` (shared doubles).
+  `tests/test_worker_lifecycle.py`: one CP1 assertion changed on purpose (see below).
+
+**Decisions and alternatives**
+- *Claim at dispatch (chosen) vs process lock (rejected: one process only) vs leader-elected scheduler (rejected alone:
+  doesn't stop stale/redelivered items) vs SQS FIFO dedup (5-min window only).* The DB row decides; queue items are hints.
+- *Attempt reserved in the same statement as the claim* — no window where a claimed borrower has an unreserved attempt.
+  The `call_attempts` audit row is written right after; if that fails the claim is released and the attempt refunded.
+- *Fencing token* rather than owner string alone: a worker whose claim was reaped and later re-issued cannot write.
+- *Lease expiry → quarantine, not retry*: an expired claim means the worker died mid-call; the vendor may have connected.
+- *Unknown outcome (`error`) → quarantine.* **Changed CP1 behaviour**: CP1 retried after the normal backoff. A delay does
+  not prove the earlier call ended or never connected, so CP2 parks it for reconciliation. The CP1 test assertion was
+  updated from `status == 'pending'` to `status == 'quarantined'` (stricter, not weaker); this is the only change to an
+  existing test.
+- *`timeout` still retries after backoff*: vendor docs say these INVITEs never received a final carrier response
+  (never connected). Assumption; production must also send a vendor hang-up/CANCEL.
+- *Enqueue lease (scheduler dedup)*: efficiency only; lost messages recover after `enqueue_lease_s`.
+- *Compliance assumption*: the rule governs call **initiation** in `[08:00, 19:00)` IST; calls started before 19:00 may
+  end after it. **Lender compliance to confirm.** `dial_guard_s = 60`: the vendor stamps the start after its API
+  round-trip (0.15 s nominal; up to ~19 sim-s measured on this host's default timer) plus clock skew; 60 s costs 1 minute
+  of a 660-minute day (0.15 %). Deferral: a call blocked by compliance consumes no attempt; the borrower stays/returns to
+  `pending` and nothing (scheduler or dispatcher) will start it before 08:00.
+- *Test change during implementation*: my new test `test_worker_waiting_for_capacity_across_cutoff_does_not_dial`
+  first asserted that `next_attempt_at` is rewritten to the next morning. The implementation instead leaves the borrower
+  pending (safe, because every dial path is gated). I replaced that storage-level assertion with a stronger behavioural
+  one (no dial at 07:59 next day, dial allowed at 08:00). Recorded here because it changed a test I wrote.
+
+**Regression tests — before fix (CP1 code + new tests):** 52 collected → **24 failed, 28 passed.** The 23 prior tests
+passed; 5 new cases passed because those window instants were already correct (07:59, 08:00, 18:59 IST and UTC 02:29 /
+13:29). The 24 failures included: two vendor calls for concurrent/sequential duplicates; redial after PTP and after
+ineligibility; dial before retry time and at the cap; `[1,1,1,2,2,2,…]` from 3 scheduler replicas; `AttributeError` for the
+missing claim/quarantine APIs; 19:00/19:01/19:20/19:41 treated as in-window; UTC 02:30Z/13:30Z misjudged; naive datetime
+accepted; dial after 19:00 for an item queued at 18:59 and for a worker that waited for capacity; no API-latency guard.
+Full list: `bench/checkpoints/cp2/tests_before_fix.txt`.
+
+**Regression tests — after fix:** **52 passed** (6 original + 17 CP1 + 29 CP2), 4 consecutive runs.
+
+**Simulator (calibrated harness)** — `bench/checkpoints/cp2/COMPARISON.md`. cp1 → cp2:
+
+| | default s7 | default s11 | replicas 3 s7* | hang 0.05 s11 | hang 0 s7* |
+|---|---|---|---|---|---|
+| dials placed | 12,680 → 12,399 | 12,844 → 12,299 | 1,972 → 12,274 | 11,505 → 10,993 | 13,553 → 13,472 |
+| dup within 10 min | 3,338 → **0** | 3,515 → **0** | 272 → **0** | 2,420 → **0** | 3,979 → **0** |
+| dials after PTP | 1,437 → **0** | 1,503 → **0** | 203 → **0** | 1,538 → **0** | 1,334 → **0** |
+| over attempt cap | 1,530 → **0** | 1,591 → **0** | 98 → **0** | 2,006 → **0** | 1,133 → **0** |
+| out-of-window | 1,030 → **0** | 1,122 → **0** | 7 → **0** | 1,005 → **0** | 1,123 → **0** |
+| latest dial | 20:00 → 18:58 | 20:04 → 18:58 | 19:12 → 18:59 | 20:01 → 18:58 | 20:00 → 18:58 |
+| stuck in_progress | 40 → **0** | 40 → **0** | 40 → **0** | 39 → **0** | 39 → **0** |
+| reached RPC | 3,261 → 4,406 | 3,228 → 4,390 | 532 → 4,402 | 2,726 → 3,869 | 3,773 → 4,781 |
+| PTP borrowers | 1,286 → 1,398 | 1,290 → 1,454 | 219 → 1,431 | 1,142 → 1,206 | 1,467 → 1,630 |
+| worker exceptions | 0 → 0 | 0 → 0 | 40 → 0 | 0 → 0 | n/a → 0 |
+\* no CP1 run for this scenario; left value is the original code.
+
+**Concise RCA evidence for REPORT.md**
+- Duplicates / post-PTP / over-cap: no claim; dispatcher only rejected `in_progress`. Fixed by one conditional UPDATE that
+  is the only way to start a call. Proof: 0 in all scenarios; ~2,000 stale items per day rejected by the claim (logged).
+- After-hours calls: `hour <= 19` predicate + no dispatch-time check. Fixed by `[08:00, 19:00)` IST + guard + three gates.
+  Proof: 0 out-of-window, latest 18:58–18:59, including `--hang-rate 0`.
+
+**AI mistakes / incomplete work found in this checkpoint (genuine)**
+1. CP1's recommendation to retry unknown-outcome calls after a backoff was unsafe (a delay does not show the first call
+   ended); the reviewer's prompt flagged it, and CP2 changed it to quarantine.
+2. I over-specified one new test (storage detail instead of behaviour); replaced before the fix commit as described above.
+
+**Remaining limitations**
+- **Not a multi-pod proof.** The simulator has one process and SQLite. The claim relies on single-statement row
+  atomicity, which Postgres also provides, but cross-pod behaviour was not executed. Channel and rate limits are still
+  process-local (CP3).
+- Quarantined borrowers need a reconciliation job against vendor CDRs (not built); until then they are never redialed.
+- Claim leases are not renewed; safe only because `dial_timeout_s` bounds a call (lease = timeout + 5 min). Long-running
+  calls in production need lease heartbeats.
+- `timeout` retries rely on the vendor docs' "no final response" semantics; production needs an explicit hang-up/CANCEL.
+- `attempts` is still lifetime, not per day; 429s still consume attempts and are re-queued immediately (CP3).
+- Compliance initiation-only interpretation and the 60 s guard need lender sign-off; holidays/DND/consent not modelled.

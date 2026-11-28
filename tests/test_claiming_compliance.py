@@ -210,7 +210,13 @@ def test_worker_waiting_for_capacity_across_cutoff_does_not_dial():
         assert vendor.calls == []
         r = row(store)
         assert r["attempts"] == 0 and r["status"] == "pending"
-        assert r["next_attempt_at"] >= ist(8, 0, day=25).isoformat()
+        # deferred until the next window: still blocked overnight, callable again from 08:00
+        clock.set(ist(7, 59, day=25))
+        await d.handle(QueueItem(1, clock.now()))
+        assert vendor.calls == []
+        clock.set(ist(8, 0, day=25))
+        await d.handle(QueueItem(1, clock.now()))
+        assert vendor.calls == [1] and row(store)["attempts"] == 1
     asyncio.run(go())
 
 

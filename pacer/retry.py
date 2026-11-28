@@ -3,9 +3,9 @@ from datetime import datetime, timedelta
 
 from .config import PacerConfig
 
-# "timeout" (hung INVITE) and "error" (outcome unknown after dialing) are treated as placed-but-
-# unresolved: they count as an attempt and retry only after the normal backoff.
-RETRYABLE = {"no_answer", "busy", "failed", "callback", "timeout", "error"}
+# "timeout" (hung INVITE, never got a final carrier response) counts as an attempt and retries after
+# the normal backoff. "error" (outcome unknown) is NOT retryable: the dispatcher quarantines it (CP2).
+RETRYABLE = {"no_answer", "busy", "failed", "callback", "timeout"}
 TERMINAL = {"ptp", "refused"}
 
 

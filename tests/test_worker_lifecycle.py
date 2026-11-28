@@ -202,10 +202,11 @@ def test_unexpected_exception_during_dial_is_uncertain_not_blindly_retried():
         except Exception:
             pass
         r = row(store)
-        assert r["status"] == "pending" and r["last_outcome"] == "error"
+        # CP2 policy (stricter than CP1's "retry after backoff"): a delay does not prove the uncertain
+        # call ended, so the borrower is quarantined for reconciliation and never auto-redialed.
+        assert r["status"] == "quarantined" and r["last_outcome"] == "error"
         assert r["attempts"] == 1, "vendor may have placed the call: count it"
-        assert r["next_attempt_at"] >= (T0 + timedelta(minutes=30)).isoformat(), "no immediate redial"
-        assert queue.empty(), "must not be re-queued straight away"
+        assert queue.empty(), "must not be re-queued"
         (a,) = attempts(store)
         assert a["outcome"] == "error" and a["ended_at"] is not None
     asyncio.run(go())
