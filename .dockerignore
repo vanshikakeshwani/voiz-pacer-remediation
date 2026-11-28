@@ -1,0 +1,6 @@
+# Build context = application code only
+*
+!pacer/
+!requirements-runtime.txt
+pacer/**/__pycache__
+pacer/**/*.py[cod]

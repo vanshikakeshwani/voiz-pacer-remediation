@@ -79,7 +79,8 @@ class Borrower:
 
 
 # call_attempts outcomes that mean "no call was placed": they do not count as an attempt
-NOT_PLACED = ("rate_limited", "compliance_deferred", "cancelled_before_dial", "not_dialed", "shutdown_before_dial")
+NOT_PLACED = ("rate_limited", "compliance_deferred", "cancelled_before_dial", "not_dialed", "shutdown_before_dial",
+              "protection_unavailable")
 
 
 class Store:

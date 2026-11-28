@@ -9,7 +9,9 @@ for SQS and RDS. Runs until SIGTERM/SIGINT, then drains (see pacer.lifecycle):
 
 Environment: MAX_CONCURRENCY (local in-flight limit), TRUNK_CHANNELS (licence, shared), RUN_SCHEDULER,
 LOG_PATH (optional file; logs always go to stdout), PACER_HEALTH_FILE (read by `python -m pacer.health`),
-DRAIN_DEADLINE_S (keep below the ECS stopTimeout, max 120 s on Fargate), ECS_AGENT_URI (set by ECS).
+DRAIN_DEADLINE_S (keep below the ECS stopTimeout, max 120 s on Fargate), ECS_AGENT_URI (set by ECS),
+REQUIRE_TASK_PROTECTION (refuse new calls if protection cannot be set), PACER_DRAIN_FILE (if this file appears the
+task drains and exits: deploy procedure), STALL_ALERT_S (event=dispatch_stall threshold, alarm source).
 """
 import asyncio
 import os
@@ -37,7 +39,9 @@ async def serve() -> None:
     queue: asyncio.Queue = asyncio.Queue()
     slots = SlotPool(cfg.max_concurrency)
     lifecycle = Lifecycle(clock, TaskProtection.from_env(),
-                          status_path=os.getenv("PACER_HEALTH_FILE", "/tmp/pacer-health.json"))
+                          status_path=os.getenv("PACER_HEALTH_FILE", "/tmp/pacer-health.json"),
+                          drain_file=os.getenv("PACER_DRAIN_FILE", "/tmp/pacer-drain"),
+                          stall_alert_s=float(os.getenv("STALL_ALERT_S", "300")))
     dispatcher = Dispatcher(store, queue, MockTelephony(clock), slots, clock, cfg,
                             owner=os.getenv("HOSTNAME", ""), lifecycle=lifecycle)
     install_signal_handlers(lifecycle)

@@ -433,3 +433,74 @@ DRAINING → STOPPED in ~3 s, then health `unhealthy` (exit 1).
   ECS task-protection behaviour was not validated against AWS (no account) — only the request shape is tested.
 - The task definition still needs the health-check command, `stopTimeout = 120` and the IAM permission (CP5).
 - Health status is a local file: if it cannot be written, the check reports unhealthy (by design).
+
+---
+
+## Entry 6 — Checkpoint 5: AWS infrastructure, security and deployment remediation
+
+**Date:** 2026-11-28 · **Model:** Claude Opus 5.5 (`claude-opus-5-5`) in Claude Code (desktop)
+**Prompt (summary):** "Consolidated CP5 (40 min), IaC only, no AWS: private Multi-AZ encrypted RDS in ap-south-1,
+SG-to-SG paths, vendor egress; Secrets Manager, `.env.example`, split least-privilege roles incl. task protection;
+SQS visibility/retention/long polling/KMS/DLQ with honest duplicate-delivery semantics; ECS health command, stopTimeout
+120, drain deadline, immutable images, circuit breaker, no CPU scaling, conservative single-dialer constraint, protection
+failure handling, deploy drain procedure; hardened Dockerfile + `.dockerignore`; 3–5 alarms on emitted metrics within
+~10 min; fmt / validate / Checkov / Docker where possible; document evidence and cost assumptions; commit."
+
+**Files changed**
+- `infra/main.tf` — rewritten (see `infra/README.md` §1 for the before/after table).
+- `infra/README.md` (new) — before/after, incident→infra matrix, deploy procedure, scaling, SQS contract, alarms,
+  rotation and data-migration actions, validation results, cost assumptions.
+- `Dockerfile` — `python:3.12.8-slim-bookworm`, runtime deps only, uid 10001, HEALTHCHECK, exec-form entrypoint,
+  `/tmp` for status/drain files. `.dockerignore` (new) — allow-list: `pacer/` + `requirements-runtime.txt`.
+- `requirements-runtime.txt` (new) — `tzdata==2025.2` (IANA data for `ZoneInfo("Asia/Kolkata")` independent of the OS
+  image; this Windows host showed the failure mode in Phase 1). Not installed locally (no downloads in this session).
+- `.env` removed (original FAKE values remain in baseline commit `788968a` as evidence); `.env.example` (placeholders);
+  `.gitignore` now ignores `.env*` (except the example), `*.tfvars`, `*.tfplan`, `*.key`, `crash.log`.
+- App hooks needed by the infrastructure: `pacer/lifecycle.py` — `TaskProtection(required=…)` (`REQUIRE_TASK_PROTECTION`):
+  if protection is required and cannot be set, `hold()` reports it and the dispatcher starts no new call (claim given
+  back as `protection_unavailable`, no attempt used, active calls untouched); `Lifecycle(drain_file=…)` drains when
+  `PACER_DRAIN_FILE` appears (deploy trigger via ECS Exec); `check_stall()` logs `event=dispatch_stall` after
+  `STALL_ALERT_S` (300 s) with work and free channels (alarm source, independent of the 15-min health threshold).
+  `pacer/dispatcher.py`, `pacer/store.py` (`protection_unavailable` in `NOT_PLACED`), `pacer/health.py` (protection error →
+  degraded), `pacer/main.py` (env wiring). Tests: `tests/test_ops_hooks.py` (5).
+
+**Decisions**
+- *Single active dialer (`desired_count = 1`) with no deploy overlap (`min 0 / max 100`).* The shared claim/budget logic
+  only works across tasks on a shared Postgres; this repo has no Postgres/SQS adapters. A short dialing gap per deploy
+  is preferred to two pacers on one trunk.
+- *No autoscaling at all* rather than a different metric: throughput is trunk-bound (simulator: ~560/h at 20 channels,
+  ~1,100–1,250/h at 40, ~1,750/h plateau at the start cap).
+- *SQS 960 s visibility, 1 h retention, DLQ 5 receives*: the DB claim is authoritative; the queue is a hint.
+- *Alarms on log metric filters* over `event=` lines the app emits (no new dependencies, no EMF assumptions).
+- *VPC/NAT supplied as prerequisites*, not created here (scope); egress 443 to `0.0.0.0/0` because the vendor's API IP
+  ranges are unknown — narrow when published.
+- *Instance sizes* (`db.t4g.medium` Multi-AZ; 0.5 vCPU / 1 GB task) are judgement, not load-tested.
+
+**Commands and results**
+```
+terraform -chdir=infra fmt -check -diff                       # Terraform v1.17.2: exit 0 (original: exit 3)
+checkov -d infra --framework terraform --compact --quiet --skip-download -o cli   # 3.4.11: 140 passed / 5 failed (orig 22 / 31)
+checkov -f Dockerfile --framework dockerfile --compact -o cli # 47 passed / 0 failed (orig 21 / 3)
+python bench/tools/run.py pytest -q -p no:cacheprovider       # 93 passed
+```
+Not run: `terraform init/validate` (provider download not approved), `docker build`, hadolint (not installed).
+Remaining Checkov findings are documented exceptions (KMS default key policy ×3, vendor-secret auto-rotation, 1-year
+log retention) — no suppressions. Raw outputs: `bench/checkpoints/cp5/`.
+
+**Tests:** 93 passed (88 previous + 5 new). The 5 hook tests were written after the hook code in this checkpoint, so
+there is no recorded failing-before run for them (they would fail on CP4 because the parameters did not exist).
+
+**AI mistakes found in this checkpoint (genuine)**
+1. My first Dockerfile used a `pip install --require-hashes … || pip install …` fallback, which silently disables the
+   hash check; replaced with a plain pinned install (hash pinning belongs in a generated lock file).
+2. A scripted text replacement on the Dockerfile did not apply (escaped backslash mismatch) and printed the unchanged
+   line; caught by grepping the result and fixed with an exact edit.
+
+**Remaining risks / prerequisites before any deployment**
+- `terraform validate` + a reviewed `plan` in a sandbox account; LocalStack or AWS docs check of task-protection
+  semantics during deployments and of `aws:SourceAccount` / KMS key-policy conditions.
+- Postgres store, Postgres-backed TrunkBudget (advisory lock, DB clock, heartbeats) and an SQS adapter
+  (receive → claim → delete, visibility extension) — required before >1 task.
+- Credential rotation and US data migration/deletion (`infra/README.md` §6).
+- CDR reconciliation job and CDR-based compliance metrics; automated deploy drain in the pipeline.
+- Docker image build/scan in CI (hadolint, Trivy), image digest pinning, ECR immutable tags.

@@ -11,13 +11,21 @@ logs/*
 *.log
 out/
 
-# Local secrets / overrides (the committed .env holds only the original, explicitly FAKE values under review)
-.env.local
+# Local secrets / overrides. The original .env (FAKE values, kept in baseline commit 788968a as incident
+# evidence) was removed in CP5; use .env.example. Real credentials must never be committed.
+.env
+.env.*
+!.env.example
 *.local.env
 *.pem
+*.key
 
 # Terraform local state / providers (state can contain secrets)
 .terraform/
 *.tfstate
 *.tfstate.*
 .terraform.lock.hcl
+*.tfvars
+!*.tfvars.example
+crash.log
+*.tfplan

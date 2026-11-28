@@ -1,0 +1,3 @@
+# Runtime dependencies of the pacer service (container image). Justification: IANA timezone data for
+# zoneinfo.ZoneInfo("Asia/Kolkata") independent of the OS image. Pure data package, no code execution at import.
+tzdata==2025.2

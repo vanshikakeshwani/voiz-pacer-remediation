@@ -46,6 +46,8 @@ def evaluate(s: dict, now: float, stale_s: float = STALE_S, stall_s: float = STA
 
     if s.get("unknown_leases", 0) > 0:
         reasons.append("channels_held_for_reconciliation")
+    if s.get("protection_error"):
+        reasons.append("task_protection_unavailable")
     has_work = s.get("in_window") and s.get("backlog", 0) > 0
     since_call = age("last_call_started")
     if has_work and s.get("channels_free", 0) > 0 and (since_call is None or since_call > stall_s):

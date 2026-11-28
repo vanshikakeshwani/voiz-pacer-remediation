@@ -46,8 +46,12 @@ class TaskProtection:
     """
 
     def __init__(self, transport: Optional[Callable[[bool, int], None]] = None,
-                 expires_minutes: int = 15, refresh_s: float = 300.0, wall: Callable[[], float] = time.time):
+                 expires_minutes: int = 15, refresh_s: float = 300.0, wall: Callable[[], float] = time.time,
+                 required: bool = False):
         self.transport = transport
+        # required=True (production): if protection cannot be enabled, refuse to START new calls (active calls
+        # are unaffected) and surface the error in health/alarms. False: log and continue (availability first).
+        self.required = required
         self.expires_minutes = expires_minutes
         self.refresh_s = refresh_s
         self.wall = wall
@@ -61,7 +65,8 @@ class TaskProtection:
     @classmethod
     def from_env(cls) -> "TaskProtection":
         uri = os.getenv("ECS_AGENT_URI")
-        return cls(_http_transport(uri) if uri else None)
+        required = os.getenv("REQUIRE_TASK_PROTECTION", "false").lower() == "true"
+        return cls(_http_transport(uri) if uri else None, required=required)
 
     async def set(self, enabled: bool) -> None:
         try:
@@ -73,11 +78,13 @@ class TaskProtection:
             self.last_error = type(e).__name__
             log.warning("event=task_protection_error enabled=%s err=%s", enabled, type(e).__name__)
 
-    async def hold(self) -> None:
+    async def hold(self) -> bool:
+        """Register an active call; returns False if protection is required but could not be enabled."""
         self._active += 1
         async with self._lock:
             if self._active > 0 and (not self.enabled or self.wall() - self._set_at > self.refresh_s):
                 await self.set(True)
+        return self.enabled or not self.required
 
     def release(self) -> None:
         self._active -= 1
@@ -109,7 +116,8 @@ def _http_transport(uri: str) -> Callable[[bool, int], None]:
 
 class Lifecycle:
     def __init__(self, clock=None, protection: Optional[TaskProtection] = None, status_path: Optional[str] = None,
-                 status_interval_s: float = 5.0, wall: Callable[[], float] = time.time):
+                 status_interval_s: float = 5.0, wall: Callable[[], float] = time.time,
+                 drain_file: Optional[str] = None, stall_alert_s: float = 300.0):
         self.clock = clock
         self.protection = protection or TaskProtection()
         self.status_path = status_path
@@ -121,6 +129,9 @@ class Lifecycle:
         self.active_calls = 0
         self.heartbeats = {"loop": wall(), "scheduler": None, "worker": None, "last_call_started": None}
         self.probe: Callable[[], dict] = dict
+        self.drain_file = drain_file            # operator drain trigger (e.g. `touch` via ECS Exec during a deploy)
+        self.stall_alert_s = stall_alert_s      # emit event=dispatch_stall after this long (alarm source)
+        self.started_at = wall()
 
     @property
     def accepting(self) -> bool:
@@ -136,10 +147,11 @@ class Lifecycle:
     def beat(self, name: str) -> None:
         self.heartbeats[name] = self.wall()
 
-    async def call_started(self) -> None:
+    async def call_started(self) -> bool:
+        """Count an active call and hold task protection. False = protection required but unavailable."""
         self.active_calls += 1
         self.beat("last_call_started")
-        await self.protection.hold()
+        return await self.protection.hold()
 
     def call_finished(self) -> None:
         self.active_calls -= 1
@@ -162,10 +174,27 @@ class Lifecycle:
             json.dump(self.status(), f)
         os.replace(tmp, self.status_path)             # atomic: the health check never reads half a file
 
+    def check_stall(self, s: dict) -> bool:
+        """Eligible work + free channels + no call started for stall_alert_s -> log event=dispatch_stall."""
+        if self.state != RUNNING or not (s.get("in_window") and s.get("backlog", 0) > 0 and s.get("channels_free", 0) > 0):
+            return False
+        last = self.heartbeats["last_call_started"] or self.started_at
+        if self.wall() - last < self.stall_alert_s:
+            return False
+        log.warning("event=dispatch_stall seconds_since_last_call=%d backlog=%d channels_free=%d",
+                    self.wall() - last, s.get("backlog", 0), s.get("channels_free", 0))
+        return True
+
     async def monitor(self) -> None:
+        last_stall_log = 0.0
         while self.state != STOPPED:
             self.beat("loop")
+            if self.drain_file and self.state == RUNNING and os.path.exists(self.drain_file):
+                self.request_shutdown("drain_file")
             try:
+                s = self.status()
+                if self.wall() - last_stall_log >= 60 and self.check_stall(s):
+                    last_stall_log = self.wall()
                 self.write_status()
             except OSError as e:
                 log.warning("event=status_write_failed err=%s", type(e).__name__)

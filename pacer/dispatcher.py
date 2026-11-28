@@ -112,7 +112,13 @@ class Dispatcher:
         if not await self._final_gate(b):
             return None
         if self.lifecycle is not None:
-            await self.lifecycle.call_started()          # ECS task protection on BEFORE the vendor is contacted
+            protected = await self.lifecycle.call_started()   # ECS task protection on BEFORE the vendor is contacted
+            if not protected:                                  # required but unavailable: start no new call
+                self.lifecycle.call_finished()
+                await self.store.release_claim(b.id, b.claim_token, self.clock.now() + timedelta(minutes=5),
+                                               "protection_unavailable", b.attempt_id)
+                log.error("event=protection_required_failed borrower=%s attempt_id=%s", b.id, b.attempt_id)
+                return None
             if not await self._final_gate(b):            # drain may have begun while protection was being set
                 self.lifecycle.call_finished()
                 return None
