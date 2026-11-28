@@ -52,6 +52,9 @@ class ScriptedVendor:
         step = self.script.pop(0) if self.script else "no_answer"
         if step == "hang":
             await asyncio.Event().wait()
+        if step == "slow":                      # a call that takes ~0.2 s of real time, then ends normally
+            await asyncio.sleep(0.2)
+            step = "no_answer"
         if step == "429":
             raise RateLimited("429 Too Many Requests")
         if step == "503":
